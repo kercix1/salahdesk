@@ -44,7 +44,7 @@ export function GeneralPage({
           highlighted={highlightedId === 'gen-startup'}
           compact={compact}
           label="Launch at Windows startup"
-          description="Automatically start SalahDesk in the background when you sign in."
+          description="Automatically start salahdesk in the background when you sign in."
         >
           <ToggleSwitch
             label="Launch at Windows startup"
@@ -152,7 +152,7 @@ export function GeneralPage({
           highlighted={highlightedId === 'gen-updates'}
           compact={compact}
           label="Check for updates automatically"
-          description="Periodically check for new SalahDesk releases in the background."
+          description="Periodically check for new salahdesk releases in the background."
         >
           <ToggleSwitch
             label="Check for updates automatically"
@@ -162,10 +162,10 @@ export function GeneralPage({
         </SettingRow>
         <SettingRow
           compact={compact}
-          label="SalahDesk version 1.0.0"
+          label="salahdesk version 1.0.0"
           description="All preferences are stored locally and restored automatically."
         >
-          <ActionButton onClick={() => notify('SalahDesk is up to date (v1.0.0)')}>
+          <ActionButton onClick={() => notify('salahdesk is up to date (v1.0.0)')}>
             <RefreshCw className="w-3.5 h-3.5" />
             Check for updates
           </ActionButton>

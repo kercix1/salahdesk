@@ -31,10 +31,10 @@ export function AdvancedPage({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'salahdesk-settings.json';
+    a.download = 'salahdesk.json';
     a.click();
     URL.revokeObjectURL(url);
-    notify('Exported settings to salahdesk-settings.json');
+    notify('Exported settings to salahdesk.json');
   };
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -62,7 +62,7 @@ export function AdvancedPage({
         onImportSettings(merged);
         notify('Settings imported and saved');
       } catch {
-        notify('Could not parse settings file — expected valid SalahDesk JSON');
+        notify('Could not parse settings file — expected valid salahdesk JSON');
       }
     };
     reader.readAsText(file);
@@ -224,7 +224,7 @@ export function AdvancedPage({
           highlighted={highlightedId === 'adv-reset'}
           compact={compact}
           label="Restore factory defaults"
-          description="Clear all saved preferences and return SalahDesk to its initial configuration."
+          description="Clear all saved preferences and return salahdesk to its initial configuration."
         >
           <ActionButton variant="danger" onClick={onRequestReset}>
             Restore defaults

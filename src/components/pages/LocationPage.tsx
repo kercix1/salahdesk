@@ -96,7 +96,7 @@ export function LocationPage({ settings, update, highlightedId, notify }: PagePr
           highlighted={highlightedId === 'loc-auto'}
           compact={compact}
           label="Automatic location detection"
-          description="Allow SalahDesk to update coordinates automatically when traveling."
+          description="Allow salahdesk to update coordinates automatically when traveling."
         >
           <div className="flex items-center gap-2.5">
             <ActionButton onClick={handleDetectLocation} disabled={locating}>

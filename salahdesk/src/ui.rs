@@ -70,6 +70,10 @@ pub enum ControlAction {
     SetBgSwatch(usize),
     SetBorderSwatch(usize),
     SetBackdrop(u8),
+    SetSurfaceStyle(u8), // 0 solid, 1 blur, 2 liquid glass
+    DragGlassTint,
+    DragGlassRim,
+    SetGlassBlurPreset(u8), // 0 subtle, 1 clear, 2 frosted
     ToggleWidgetBlur,
     SetDensity(bool),
     DragUiScale,
@@ -143,7 +147,7 @@ pub struct SearchItem {
     pub keywords: &'static str,
 }
 
-pub const SEARCH_INDEX: [SearchItem; 44] = [
+pub const SEARCH_INDEX: [SearchItem; 47] = [
     SearchItem { page: PageId::General, id: "gen-startup", title: "Launch at Windows startup", section: "Startup", keywords: "boot auto login run" },
     SearchItem { page: PageId::General, id: "gen-clock", title: "Time format", section: "Regional & Time", keywords: "12h 24h clock am pm" },
     SearchItem { page: PageId::General, id: "gen-sec", title: "Show seconds in countdown", section: "Regional & Time", keywords: "seconds timer live" },
@@ -164,11 +168,14 @@ pub const SEARCH_INDEX: [SearchItem; 44] = [
     SearchItem { page: PageId::Appearance, id: "app-weight", title: "Font weight", section: "Widget Typography", keywords: "light normal medium semibold bold" },
     SearchItem { page: PageId::Appearance, id: "app-spacing", title: "Letter spacing", section: "Widget Typography", keywords: "tracking character spacing" },
     SearchItem { page: PageId::Appearance, id: "app-bg", title: "Background color", section: "Widget Background & Border", keywords: "dark background hex" },
+    SearchItem { page: PageId::Appearance, id: "app-blur", title: "Surface style (Solid / Blur / Liquid Glass)", section: "Widget Background & Border", keywords: "glass liquid frosted acrylic blur solid material" },
     SearchItem { page: PageId::Appearance, id: "app-opacity", title: "Opacity / transparency", section: "Widget Background & Border", keywords: "alpha transparent" },
+    SearchItem { page: PageId::Appearance, id: "app-glass-tint", title: "Glass tint opacity", section: "Widget Background & Border", keywords: "liquid glass tint opacity translucency" },
+    SearchItem { page: PageId::Appearance, id: "app-glass-rim", title: "Rim highlight intensity", section: "Widget Background & Border", keywords: "liquid glass specular rim bevel glow" },
+    SearchItem { page: PageId::Appearance, id: "app-glass-blur", title: "Glass blur preset", section: "Widget Background & Border", keywords: "liquid glass subtle clear frosted backdrop" },
     SearchItem { page: PageId::Appearance, id: "app-border", title: "Border / stroke", section: "Widget Background & Border", keywords: "outline stroke toggle" },
     SearchItem { page: PageId::Appearance, id: "app-bthick", title: "Border thickness", section: "Widget Background & Border", keywords: "width stroke px" },
     SearchItem { page: PageId::Appearance, id: "app-bcolor", title: "Border color", section: "Widget Background & Border", keywords: "stroke color hex" },
-    SearchItem { page: PageId::Appearance, id: "app-blur", title: "Blur / acrylic backdrop", section: "Widget Background & Border", keywords: "glass frosted acrylic blur" },
     SearchItem { page: PageId::Appearance, id: "app-header", title: "Show city header", section: "Content Toggles", keywords: "location header title" },
     SearchItem { page: PageId::Appearance, id: "app-cd", title: "Show next prayer countdown", section: "Content Toggles", keywords: "countdown timer remaining" },
     SearchItem { page: PageId::Appearance, id: "app-names", title: "Show prayer name labels", section: "Content Toggles", keywords: "labels names hide show" },

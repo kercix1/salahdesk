@@ -215,7 +215,7 @@ export default function App() {
           <AppWindow className="w-5 h-5 text-white" />
         </div>
         <h2 className="text-[15px] font-semibold text-white">
-          {windowState === 'minimized' ? 'SalahDesk Settings minimized' : 'SalahDesk Settings closed'}
+          {windowState === 'minimized' ? 'salahdesk minimized' : 'salahdesk closed'}
         </h2>
         <p className="text-[12.5px] text-[var(--text-secondary)] mt-1.5 max-w-[320px]">
           {windowState === 'minimized'
@@ -395,7 +395,7 @@ export default function App() {
       <ConfirmModal
         open={resetModalOpen}
         title="Restore factory defaults?"
-        message="This will reset all SalahDesk settings, prayer offsets, accent colors, and widget placement back to their initial values."
+        message="This will reset all salahdesk settings, prayer offsets, accent colors, and widget placement back to their initial values."
         confirmLabel="Restore defaults"
         danger
         onConfirm={handleConfirmReset}

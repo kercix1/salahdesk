@@ -37,7 +37,7 @@ export function DesktopModePage({ settings, update, highlightedId, notify }: Pag
           highlighted={highlightedId === 'dm-preview'}
           compact={compact}
           label="Show desktop widget preview"
-          description="Render the live SalahDesk prayer widget on the right side of this workspace on wide screens."
+          description="Render the live salahdesk prayer widget on the right side of this workspace on wide screens."
         >
           <ToggleSwitch
             label="Show desktop widget preview"

@@ -158,6 +158,20 @@ pub enum DensityMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SurfaceStyle {
+    Solid,
+    Blur,
+    LiquidGlass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlassBlurPreset {
+    Subtle,
+    Clear,
+    Frosted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WidgetLayout {
     Vertical,
     Horizontal,
@@ -307,10 +321,14 @@ pub struct Settings {
     // Appearance — Widget Surface & Border
     pub widget_bg_rgb: [u8; 3],
     pub widget_opacity: i32,
+    pub surface_style: SurfaceStyle,
+    pub glass_tint_opacity: i32,  // 5..=90 %
+    pub glass_rim_intensity: i32, // 0..=100 %
+    pub glass_blur_preset: GlassBlurPreset,
     pub widget_border_enabled: bool,
     pub widget_border_thickness: i32, // 0..=4 px
     pub widget_border_rgb: [u8; 3],
-    pub widget_blur_enabled: bool,
+    pub widget_blur_enabled: bool, // legacy field retained for backward compatibility
 
     // Appearance — Widget Content Toggles
     pub show_city_header: bool,
@@ -385,6 +403,10 @@ impl Default for Settings {
 
             widget_bg_rgb: [22, 25, 31],
             widget_opacity: 92,
+            surface_style: SurfaceStyle::Solid,
+            glass_tint_opacity: 32,
+            glass_rim_intensity: 65,
+            glass_blur_preset: GlassBlurPreset::Clear,
             widget_border_enabled: true,
             widget_border_thickness: 1,
             widget_border_rgb: [255, 255, 255],
@@ -574,18 +596,27 @@ impl Settings {
         PathBuf::from("salahdesk.json")
     }
 
+    fn parse_loaded(raw: &str) -> Option<Self> {
+        let mut s = serde_json::from_str::<Settings>(raw).ok()?;
+        // Preserve legacy widget_blur_enabled toggle when upgrading old configs.
+        if !raw.contains("\"surface_style\"") && s.widget_blur_enabled {
+            s.surface_style = SurfaceStyle::Blur;
+        }
+        Some(s)
+    }
+
     pub fn load() -> Self {
         let portable_path = Self::config_path(true);
         if portable_path.exists() {
             if let Ok(raw) = fs::read_to_string(&portable_path) {
-                if let Ok(s) = serde_json::from_str::<Settings>(&raw) {
+                if let Some(s) = Self::parse_loaded(&raw) {
                     return s;
                 }
             }
         }
         let path = Self::config_path(false);
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(s) = serde_json::from_str::<Settings>(&raw) {
+            if let Some(s) = Self::parse_loaded(&raw) {
                 return s;
             }
         }
@@ -603,6 +634,51 @@ impl Settings {
                 let _ = fs::rename(&tmp, &path);
             }
         }
+    }
+
+    pub fn migrate_config(&mut self, to_portable: bool) -> std::io::Result<()> {
+        let old_path = Self::config_path(self.portable_config_mode);
+        let new_path = Self::config_path(to_portable);
+        let prev = self.portable_config_mode;
+        self.portable_config_mode = to_portable;
+
+        if let Some(parent) = new_path.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                self.portable_config_mode = prev;
+                return Err(e);
+            }
+        }
+
+        let json = match serde_json::to_string_pretty(self) {
+            Ok(j) => j,
+            Err(e) => {
+                self.portable_config_mode = prev;
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+            }
+        };
+
+        let tmp = new_path.with_extension("json.tmp");
+        if let Err(e) = fs::write(&tmp, &json) {
+            let _ = fs::remove_file(&tmp);
+            self.portable_config_mode = prev;
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, &new_path) {
+            let _ = fs::remove_file(&tmp);
+            self.portable_config_mode = prev;
+            return Err(e);
+        }
+        if !new_path.exists() {
+            self.portable_config_mode = prev;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Destination config missing after write",
+            ));
+        }
+        if old_path != new_path && old_path.exists() {
+            fs::remove_file(&old_path)?;
+        }
+        Ok(())
     }
 
     pub fn apply_city_preset(&mut self, index: usize) {
@@ -634,24 +710,41 @@ impl Settings {
 
         match self.widget_layout {
             WidgetLayout::Compact => {
-                let h = (pad * 2.0 + 26.0) * scale;
-                let w = (if self.show_countdown { 290.0 } else { 200.0 }
-                    + if self.show_prayer_icons { 20.0 } else { 0.0 })
-                    * scale;
-                (w, h)
-            }
-            WidgetLayout::Horizontal => {
-                let item_w = (if self.show_prayer_names { 68.0 } else { 52.0 }
-                    + if self.show_arabic_names && self.show_prayer_names { 16.0 } else { 0.0 }
-                    + if self.show_prayer_icons { 14.0 } else { 0.0 })
-                    * scale;
-                let header_w = if self.show_countdown || self.show_city_header {
-                    126.0 * scale
+                // Keep outer padding unscaled to match renderer.rs geometry.
+                let h = pad * 2.0 + 26.0 * scale;
+                let icon_w = if self.show_prayer_icons { 22.0 * scale } else { 14.0 };
+                let name_w = if self.show_prayer_names {
+                    if self.show_arabic_names { 126.0 * scale } else { 74.0 * scale }
                 } else {
                     0.0
                 };
+                let time_w = 78.0 * scale;
+                let cd_w = if self.show_countdown { 116.0 * scale } else { 0.0 };
+                let w = pad * 2.0 + icon_w + name_w + time_w + cd_w;
+                (w.max(180.0), h)
+            }
+            WidgetLayout::Horizontal => {
+                let min_item_w = if self.show_prayer_names && self.show_arabic_names {
+                    108.0
+                } else if self.show_prayer_names {
+                    78.0
+                } else {
+                    62.0
+                };
+                let item_w = (min_item_w + if self.show_prayer_icons { 10.0 } else { 0.0 }) * scale;
+                let header_w = if self.show_countdown || self.show_city_header {
+                    128.0 * scale
+                } else {
+                    0.0
+                };
+                let base_h = match (self.show_prayer_icons, self.show_prayer_names) {
+                    (true, true) => 66.0,
+                    (true, false) => 52.0,
+                    (false, true) => 48.0,
+                    (false, false) => 34.0,
+                };
                 let w = pad * 2.0 + header_w + rows * item_w + (rows - 1.0) * gap;
-                let h = pad * 2.0 + 50.0 * scale;
+                let h = pad * 2.0 + base_h * scale;
                 (w.max(320.0), h)
             }
             WidgetLayout::Vertical => {

@@ -69,7 +69,7 @@ export function Sidebar({
           </svg>
         </div>
         <span className="text-[13px] font-semibold tracking-[-0.01em] text-[#f2f2f3]">
-          SalahDesk
+          salahdesk
         </span>
       </div>
 

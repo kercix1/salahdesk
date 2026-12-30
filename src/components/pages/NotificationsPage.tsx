@@ -129,7 +129,7 @@ export function NotificationsPage({ settings, update, highlightedId, notify }: P
           highlighted={highlightedId === 'not-volume'}
           compact={compact}
           label="Audio volume"
-          description="Independent playback volume for SalahDesk reminders."
+          description="Independent playback volume for salahdesk reminders."
         >
           <SliderControl
             label="Audio volume"

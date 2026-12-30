@@ -7,16 +7,17 @@ mod ui;
 
 use crate::renderer::{AppState, Renderer, CAPTION_BTN_W, TITLEBAR_H};
 use crate::settings::{
-    parse_hex_rgb, rgb_to_hex, AsrMethod, BackdropMaterial, ClockFormat, DensityMode, PageId,
-    ScreenCorner, Settings, WidgetLayout, ACCENT_SWATCHES, BG_SWATCHES, BORDER_SWATCHES,
-    CITY_PRESETS, FONT_FAMILIES, LANGUAGES,
+    parse_hex_rgb, rgb_to_hex, AsrMethod, BackdropMaterial, ClockFormat, DensityMode,
+    GlassBlurPreset, PageId, ScreenCorner, Settings, SurfaceStyle, WidgetLayout, ACCENT_SWATCHES,
+    BG_SWATCHES, BORDER_SWATCHES, CITY_PRESETS, FONT_FAMILIES, LANGUAGES,
 };
 use crate::ui::{ControlAction, RectF, TextFieldId};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HINSTANCE,
+    HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
@@ -28,13 +29,18 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::Memory::SetProcessWorkingSetSize;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_SET_VALUE, REG_SZ,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
@@ -45,23 +51,24 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsZoomed, KillTimer,
-    LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, GWLP_HWNDPARENT, GWLP_USERDATA, GWL_EXSTYLE, HICON, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, LR_DEFAULTCOLOR, LWA_ALPHA, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_RESTORE, SET_WINDOW_POS_FLAGS, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW,
+    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    IsZoomed, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_HWNDPARENT, GWLP_USERDATA, GWL_EXSTYLE, HICON,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_BOTTOM, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, LR_DEFAULTCOLOR,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_RESTORE, SET_WINDOW_POS_FLAGS, SM_CXDRAG, SM_CXFRAME, SM_CXPADDEDBORDER,
+    SM_CXSCREEN, SM_CYDRAG, SM_CYFRAME, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
     WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME, WS_VISIBLE,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 
 const TIMER_TICK_ID: usize = 1;
@@ -81,6 +88,7 @@ struct SharedCtx {
     instance: HMODULE,
     icon_big: HICON,
     icon_small: HICON,
+    msg_taskbar_created: u32,
     widget_hwnd: Cell<HWND>,
     settings_hwnd: Cell<HWND>,
     widget_dpi: Cell<f32>,
@@ -93,6 +101,7 @@ struct WidgetWinData {
     ctx: Rc<SharedCtx>,
     renderer: Renderer,
     dragging: bool,
+    drag_pending: Option<POINT>,
 }
 
 struct SettingsWinData {
@@ -108,6 +117,70 @@ unsafe fn trim_working_set() {
     let proc = GetCurrentProcess();
     let _ = K32EmptyWorkingSet(proc);
     let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+}
+
+unsafe fn sync_startup_registry(enabled: bool) -> std::result::Result<(), String> {
+    let mut hkey = HKEY::default();
+    let open_res = RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+        0,
+        KEY_SET_VALUE,
+        &mut hkey,
+    );
+    if open_res.is_err() {
+        return Err(format!("Registry open failed (code {})", open_res.0));
+    }
+
+    let result = if enabled {
+        let mut buf = [0u16; 1024];
+        let len = GetModuleFileNameW(None, &mut buf);
+        if len == 0 || len as usize >= buf.len() {
+            Err("Could not resolve executable path".to_string())
+        } else {
+            let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+            let val_wide = wide_null(&format!("\"{}\"", exe_path));
+            let bytes = std::slice::from_raw_parts(
+                val_wide.as_ptr() as *const u8,
+                val_wide.len() * std::mem::size_of::<u16>(),
+            );
+            let set_res = RegSetValueExW(hkey, w!("salahdesk"), 0, REG_SZ, Some(bytes));
+            if set_res.is_err() {
+                Err(format!("Registry write failed (code {})", set_res.0))
+            } else {
+                Ok(())
+            }
+        }
+    } else {
+        let del_res = RegDeleteValueW(hkey, w!("salahdesk"));
+        if del_res.is_err() && del_res != ERROR_FILE_NOT_FOUND {
+            Err(format!("Registry delete failed (code {})", del_res.0))
+        } else {
+            Ok(())
+        }
+    };
+
+    let _ = RegCloseKey(hkey);
+    result
+}
+
+unsafe fn build_tray_nid(hwnd: HWND, icon_small: HICON) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = ID_TRAY_ICON;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = icon_small;
+    let tip = wide_null("salahdesk");
+    let len = tip.len().min(nid.szTip.len());
+    nid.szTip[..len].copy_from_slice(&tip[..len]);
+    nid
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, icon_small: HICON) {
+    let nid = build_tray_nid(hwnd, icon_small);
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
 unsafe fn load_ico_from_bytes(target_px: i32) -> Option<HICON> {
@@ -233,10 +306,13 @@ unsafe fn apply_dwm_widget(hwnd: HWND, settings: &Settings) {
         std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
     );
 
-    let backdrop: DWM_SYSTEMBACKDROP_TYPE = if settings.widget_blur_enabled {
-        DWMSBT_TRANSIENTWINDOW
-    } else {
-        DWMSBT_NONE
+    let backdrop: DWM_SYSTEMBACKDROP_TYPE = match settings.surface_style {
+        SurfaceStyle::Solid => DWMSBT_NONE,
+        SurfaceStyle::Blur => DWMSBT_TRANSIENTWINDOW,
+        SurfaceStyle::LiquidGlass => match settings.glass_blur_preset {
+            GlassBlurPreset::Subtle => DWMSBT_MAINWINDOW,
+            GlassBlurPreset::Clear | GlassBlurPreset::Frosted => DWMSBT_TRANSIENTWINDOW,
+        },
     };
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -244,6 +320,16 @@ unsafe fn apply_dwm_widget(hwnd: HWND, settings: &Settings) {
         &backdrop as *const _ as *const _,
         std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
     );
+
+    // Extend DWM glass frame across the entire client area so premultiplied alpha
+    // exposes real backdrop blur without WS_EX_LAYERED/LWA_ALPHA fading text.
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 }
 
 unsafe fn update_widget_timer(ctx: &SharedCtx) {
@@ -286,14 +372,38 @@ unsafe fn compute_widget_rect(settings: &Settings, dpi: f32) -> (i32, i32, i32, 
     (x, y, pw, ph)
 }
 
-unsafe fn attach_to_desktop_layer(widget_hwnd: HWND) {
-    // Setting Progman as the owner (GWLP_HWNDPARENT) keeps the widget visible
-    // during Win+D (Show Desktop) while preserving WS_EX_LAYERED alpha and
-    // keeping it strictly behind normal windows (never WS_EX_TOPMOST).
-    if let Ok(progman) = FindWindowW(w!("Progman"), None) {
-        if !progman.0.is_null() {
-            SetWindowLongPtrW(widget_hwnd, GWLP_HWNDPARENT, progman.0 as isize);
+unsafe extern "system" fn find_defview_host_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if let Ok(def) = FindWindowExW(hwnd, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()) {
+        if !def.0.is_null() {
+            let out = lparam.0 as *mut HWND;
+            *out = hwnd;
+            return BOOL(0);
         }
+    }
+    BOOL(1)
+}
+
+unsafe fn attach_to_desktop_layer(widget_hwnd: HWND) {
+    // Prefer the window hosting SHELLDLL_DefView (Progman or WorkerW) so Win+D
+    // keeps the widget visible on Windows 10/11; fall back to Progman.
+    let progman = FindWindowW(w!("Progman"), None).unwrap_or_default();
+    let mut host = HWND::default();
+
+    if !progman.0.is_null() {
+        if let Ok(def) = FindWindowExW(progman, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()) {
+            if !def.0.is_null() {
+                host = progman;
+            }
+        }
+    }
+    if host.0.is_null() {
+        let _ = EnumWindows(Some(find_defview_host_cb), LPARAM(&mut host as *mut HWND as isize));
+    }
+    if host.0.is_null() {
+        host = progman;
+    }
+    if !host.0.is_null() {
+        SetWindowLongPtrW(widget_hwnd, GWLP_HWNDPARENT, host.0 as isize);
     }
 }
 
@@ -308,14 +418,13 @@ unsafe fn sync_widget_window(ctx: &SharedCtx, reposition: bool) {
 
     let (x, y, pw, ph) = compute_widget_rect(&settings, dpi);
 
-    // Ensure layered + toolwindow, NEVER topmost.
+    // Keep WS_EX_TOOLWINDOW only; never WS_EX_TOPMOST and no WS_EX_LAYERED/LWA_ALPHA
+    // (which conflicts with DWM system backdrops and fades text/icons).
     let mut ex = GetWindowLongPtrW(wh, GWL_EXSTYLE) as u32;
-    ex |= WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0;
+    ex |= WS_EX_TOOLWINDOW.0;
     ex &= !windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST.0;
+    ex &= !windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED.0;
     SetWindowLongPtrW(wh, GWL_EXSTYLE, ex as isize);
-
-    let alpha = ((settings.widget_opacity.clamp(20, 100) as f32 / 100.0) * 255.0).round() as u8;
-    let _ = SetLayeredWindowAttributes(wh, COLORREF(0), alpha, LWA_ALPHA);
 
     if reposition {
         let _ = SetWindowPos(wh, HWND_BOTTOM, x, y, pw, ph, SWP_NOACTIVATE);
@@ -383,6 +492,7 @@ unsafe fn open_settings_window(ctx: &Rc<SharedCtx>) {
         (src.bottom - src.top).max(1) as u32,
         s_dpi,
         &settings,
+        false,
     ) else {
         let _ = DestroyWindow(hwnd);
         return;
@@ -563,7 +673,17 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
             }
 
             // General
-            ControlAction::ToggleStartup => state.settings.launch_at_startup = !state.settings.launch_at_startup,
+            ControlAction::ToggleStartup => {
+                let target = !state.settings.launch_at_startup;
+                match sync_startup_registry(target) {
+                    Ok(()) => {
+                        state.settings.launch_at_startup = target;
+                    }
+                    Err(err) => {
+                        state.show_toast(format!("Startup update failed: {}", err));
+                    }
+                }
+            }
             ControlAction::SetClockFormat(is_24) => {
                 state.settings.clock_format = if is_24 {
                     ClockFormat::Hour24
@@ -642,8 +762,29 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
                 };
                 apply_dwm_settings(hwnd, &state.settings);
             }
+            ControlAction::SetSurfaceStyle(m) => {
+                state.settings.surface_style = match m {
+                    1 => SurfaceStyle::Blur,
+                    2 => SurfaceStyle::LiquidGlass,
+                    _ => SurfaceStyle::Solid,
+                };
+                state.settings.widget_blur_enabled = state.settings.surface_style != SurfaceStyle::Solid;
+            }
+            ControlAction::SetGlassBlurPreset(p) => {
+                state.settings.glass_blur_preset = match p {
+                    0 => GlassBlurPreset::Subtle,
+                    2 => GlassBlurPreset::Frosted,
+                    _ => GlassBlurPreset::Clear,
+                };
+            }
             ControlAction::ToggleWidgetBlur => {
-                state.settings.widget_blur_enabled = !state.settings.widget_blur_enabled;
+                let next = !state.settings.widget_blur_enabled;
+                state.settings.widget_blur_enabled = next;
+                state.settings.surface_style = if next {
+                    SurfaceStyle::Blur
+                } else {
+                    SurfaceStyle::Solid
+                };
             }
             ControlAction::SetDensity(compact) => {
                 state.settings.density = if compact {
@@ -737,12 +878,14 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
             }
             ControlAction::TogglePortableConfig => {
                 let portable = !state.settings.portable_config_mode;
-                state.settings.portable_config_mode = portable;
-                state.show_toast(if portable {
-                    "Portable config enabled (salahdesk.json)"
-                } else {
-                    "Using AppData\\salahdesk\\settings.json"
-                });
+                match state.settings.migrate_config(portable) {
+                    Ok(()) => state.show_toast(if portable {
+                        "Moved config to salahdesk.json"
+                    } else {
+                        "Moved config to AppData\\salahdesk\\settings.json"
+                    }),
+                    Err(e) => state.show_toast(format!("Config move failed: {}", e)),
+                }
             }
             ControlAction::ToggleLogging => state.settings.diagnostic_logging = !state.settings.diagnostic_logging,
             _ => {}
@@ -817,14 +960,43 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            open_settings_window(&data.ctx);
+            if data.drag_pending.take().is_some() {
+                let _ = ReleaseCapture();
+            }
+            let ctx = Rc::clone(&data.ctx);
+            open_settings_window(&ctx);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let locked = data.ctx.state.borrow().settings.lock_position;
             if !locked {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                data.drag_pending = Some(pt);
+                SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if let Some(start) = data.drag_pending {
+                let mut cur = POINT::default();
+                if GetCursorPos(&mut cur).is_ok() {
+                    let dx = (cur.x - start.x).abs();
+                    let dy = (cur.y - start.y).abs();
+                    let tx = GetSystemMetrics(SM_CXDRAG).max(4);
+                    let ty = GetSystemMetrics(SM_CYDRAG).max(4);
+                    if dx >= tx || dy >= ty {
+                        data.drag_pending = None;
+                        let _ = ReleaseCapture();
+                        let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if data.drag_pending.take().is_some() {
                 let _ = ReleaseCapture();
-                let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
             }
             LRESULT(0)
         }
@@ -931,6 +1103,13 @@ unsafe extern "system" fn widget_wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)
         }
+        _ if data.ctx.msg_taskbar_created != 0 && msg == data.ctx.msg_taskbar_created => {
+            // Explorer restarted: re-attach to desktop host and restore tray icon.
+            attach_to_desktop_layer(hwnd);
+            add_tray_icon(hwnd, data.ctx.icon_small);
+            let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -963,10 +1142,15 @@ unsafe extern "system" fn settings_wnd_proc(
             if wparam.0 != 0 {
                 let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
                 if IsZoomed(hwnd).as_bool() {
-                    params.rgrc[0].top += 8;
-                    params.rgrc[0].left += 8;
-                    params.rgrc[0].right -= 8;
-                    params.rgrc[0].bottom -= 8;
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    let fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    params.rgrc[0].left += fx;
+                    params.rgrc[0].right -= fx;
+                    params.rgrc[0].top += fy;
+                    params.rgrc[0].bottom -= fy;
                 }
                 return LRESULT(0);
             }
@@ -1050,6 +1234,8 @@ unsafe extern "system" fn settings_wnd_proc(
                     ControlAction::DragHueSpectrum
                     | ControlAction::DragUiScale
                     | ControlAction::DragWidgetOpacity
+                    | ControlAction::DragGlassTint
+                    | ControlAction::DragGlassRim
                     | ControlAction::DragBorderThickness
                     | ControlAction::DragWidgetTextScale
                     | ControlAction::DragLetterSpacing
@@ -1065,13 +1251,6 @@ unsafe extern "system" fn settings_wnd_proc(
                             (h.rect.w - 12.0).max(1.0),
                             h.rect.h,
                         );
-                        let is_layout_change = matches!(
-                            h.action,
-                            ControlAction::DragEdgeMargin
-                                | ControlAction::DragWidgetPadding
-                                | ControlAction::DragItemSpacing
-                                | ControlAction::DragWidgetTextScale
-                        );
                         {
                             let mut st = data.ctx.state.borrow_mut();
                             st.focused_field = None;
@@ -1079,7 +1258,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.dragging_slider = Some((h.action, track));
                         }
                         SetCapture(hwnd);
-                        sync_widget_window(&data.ctx, is_layout_change);
+                        // Keep reposition=false on initial press to match WM_MOUSEMOVE.
+                        sync_widget_window(&data.ctx, false);
                     }
                     other => {
                         if !matches!(other, ControlAction::FocusField(_) | ControlAction::ClearSearch) {
@@ -1273,18 +1453,30 @@ fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+        // Enforce single running instance; exit silently if another copy is active.
+        let single_mutex = CreateMutexW(None, false, w!("Local\\salahdesk_single_instance")).ok();
+        if let Some(h) = single_mutex {
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(h);
+                return Ok(());
+            }
+        }
+
         let open_settings_arg = std::env::args().any(|a| a == "--settings");
         let settings = Settings::load();
+        let _ = sync_startup_registry(settings.launch_at_startup);
         let instance = GetModuleHandleW(None)?;
         let icon_big = load_app_icon(instance, 48);
         let icon_small = load_app_icon(instance, 16);
         let arrow = LoadCursorW(None, IDC_ARROW)?;
+        let msg_taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
 
         let ctx = Rc::new(SharedCtx {
             state: RefCell::new(AppState::new(settings.clone())),
             instance,
             icon_big,
             icon_small,
+            msg_taskbar_created,
             widget_hwnd: Cell::new(HWND::default()),
             settings_hwnd: Cell::new(HWND::default()),
             widget_dpi: Cell::new(96.0),
@@ -1319,10 +1511,10 @@ fn main() -> Result<()> {
         };
         RegisterClassW(&wc_settings);
 
-        // 1. Create desktop prayer widget (no WS_EX_TOPMOST; owned by Progman for Win+D persistence)
+        // 1. Create desktop prayer widget (no WS_EX_TOPMOST, no WS_EX_LAYERED; owned by desktop host)
         let (wx, wy, ww, wh) = compute_widget_rect(&settings, 96.0);
         let widget_hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+            WS_EX_TOOLWINDOW,
             widget_class,
             w!("salahdesk"),
             WS_POPUP | WS_VISIBLE,
@@ -1345,8 +1537,6 @@ fn main() -> Result<()> {
         ctx.widget_dpi.set(w_dpi);
         let (rx, ry, rw, rh) = compute_widget_rect(&settings, w_dpi);
         let _ = SetWindowPos(widget_hwnd, HWND_BOTTOM, rx, ry, rw, rh, SWP_NOACTIVATE);
-        let alpha = ((settings.widget_opacity.clamp(20, 100) as f32 / 100.0) * 255.0).round() as u8;
-        let _ = SetLayeredWindowAttributes(widget_hwnd, COLORREF(0), alpha, LWA_ALPHA);
         apply_dwm_widget(widget_hwnd, &settings);
 
         let mut wrc = RECT::default();
@@ -1357,11 +1547,13 @@ fn main() -> Result<()> {
             (wrc.bottom - wrc.top).max(1) as u32,
             w_dpi,
             &settings,
+            true,
         )?;
         let widget_data = Box::new(WidgetWinData {
             ctx: Rc::clone(&ctx),
             renderer: widget_renderer,
             dragging: false,
+            drag_pending: None,
         });
         SetWindowLongPtrW(widget_hwnd, GWLP_USERDATA, Box::into_raw(widget_data) as isize);
 
@@ -1375,17 +1567,7 @@ fn main() -> Result<()> {
         }
 
         // 4. Register system tray icon (strictly "salahdesk")
-        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = widget_hwnd;
-        nid.uID = ID_TRAY_ICON;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = icon_small;
-        let tip = wide_null("salahdesk");
-        let len = tip.len().min(nid.szTip.len());
-        nid.szTip[..len].copy_from_slice(&tip[..len]);
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        add_tray_icon(widget_hwnd, icon_small);
 
         // 5. Configure idle timer and trim startup working set immediately
         update_widget_timer(&ctx);
@@ -1400,7 +1582,11 @@ fn main() -> Result<()> {
             DispatchMessageW(&msg);
         }
 
+        let nid = build_tray_nid(widget_hwnd, icon_small);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        if let Some(h) = single_mutex {
+            let _ = CloseHandle(h);
+        }
     }
     Ok(())
 }

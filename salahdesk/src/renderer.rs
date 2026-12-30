@@ -4,21 +4,27 @@ use crate::prayer::{
 };
 use crate::settings::{
     hsv_to_rgb, parse_hex_rgb, rgb_to_hex, rgb_to_hsv, AsrMethod, BackdropMaterial, ClockFormat,
-    DensityMode, FontWeightOpt, PageId, Settings, WidgetLayout, ACCENT_SWATCHES, BG_SWATCHES,
-    BORDER_SWATCHES, CITY_PRESETS, FONT_FAMILIES, LANGUAGES,
+    DensityMode, FontWeightOpt, GlassBlurPreset, PageId, Settings, SurfaceStyle, WidgetLayout,
+    ACCENT_SWATCHES, BG_SWATCHES, BORDER_SWATCHES, CITY_PRESETS, FONT_FAMILIES, LANGUAGES,
 };
 use crate::ui::{ControlAction, HitRegion, RectF, TextFieldId, SEARCH_INDEX};
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Brush, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_GRADIENT_STOP,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout1,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -219,6 +225,12 @@ impl AppState {
             ControlAction::DragWidgetOpacity => {
                 self.settings.widget_opacity = (20.0 + t * 80.0).round() as i32;
             }
+            ControlAction::DragGlassTint => {
+                self.settings.glass_tint_opacity = (5.0 + t * 85.0).round() as i32;
+            }
+            ControlAction::DragGlassRim => {
+                self.settings.glass_rim_intensity = (t * 100.0).round() as i32;
+            }
             ControlAction::DragBorderThickness => {
                 self.settings.widget_border_thickness = (t * 4.0).round() as i32;
             }
@@ -252,11 +264,28 @@ impl AppState {
     }
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct GlassCacheKey {
+    w_px: i32,
+    h_px: i32,
+    rim_pct: i32,
+    blur_preset: u8,
+    tint_rgb: [u8; 3],
+    border_rgb: [u8; 3],
+}
+
+struct GlassBrushCache {
+    key: GlassCacheKey,
+    sheen_brush: ID2D1Brush,
+    rim_brush: ID2D1Brush,
+}
+
 pub struct Renderer {
-    _d2d_factory: ID2D1Factory,
+    d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
     pub rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
+    glass_cache: Option<GlassBrushCache>,
 
     // Settings UI formats (fixed clean Segoe UI)
     fmt_title: IDWriteTextFormat,
@@ -320,12 +349,21 @@ impl Renderer {
         height_px: u32,
         dpi: f32,
         settings: &Settings,
+        transparent_bg: bool,
     ) -> Result<Self> {
         let d2d_factory: ID2D1Factory =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
-        let rt_props = D2D1_RENDER_TARGET_PROPERTIES::default();
+        let mut rt_props = D2D1_RENDER_TARGET_PROPERTIES::default();
+        if transparent_bg {
+            // Premultiplied BGRA allows DWM backdrop blur behind translucent surfaces
+            // while keeping text and icons at crisp 100% alpha.
+            rt_props.pixelFormat = D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            };
+        }
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
             pixelSize: D2D_SIZE_U {
@@ -384,10 +422,11 @@ impl Renderer {
         let fmt_w_small_center = make_text_fmt(&dwrite_factory, w_fam, 10.5 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
 
         Ok(Self {
-            _d2d_factory: d2d_factory,
+            d2d_factory,
             dwrite_factory,
             rt,
             brush,
+            glass_cache: None,
             fmt_title,
             fmt_page_heading,
             fmt_section,
@@ -561,31 +600,197 @@ impl Renderer {
         }
     }
 
+    unsafe fn draw_w_text(
+        &self,
+        text: &str,
+        r: RectF,
+        fmt: &IDWriteTextFormat,
+        color: D2D1_COLOR_F,
+        letter_spacing_px: f32,
+        glass_halo: bool,
+    ) {
+        if glass_halo {
+            let hr = RectF::new(r.x, r.y + 1.0, r.w, r.h);
+            self.draw_text_tracked(text, hr, fmt, rgba(0, 0, 0, 0.36), letter_spacing_px);
+        }
+        self.draw_text_tracked(text, r, fmt, color, letter_spacing_px);
+    }
+
+    unsafe fn ensure_glass_cache(&mut self, width: f32, height: f32, settings: &Settings) {
+        let preset_code = match settings.glass_blur_preset {
+            GlassBlurPreset::Subtle => 0u8,
+            GlassBlurPreset::Clear => 1u8,
+            GlassBlurPreset::Frosted => 2u8,
+        };
+        let key = GlassCacheKey {
+            w_px: width.round() as i32,
+            h_px: height.round() as i32,
+            rim_pct: settings.glass_rim_intensity.clamp(0, 100),
+            blur_preset: preset_code,
+            tint_rgb: settings.widget_bg_rgb,
+            border_rgb: settings.widget_border_rgb,
+        };
+        if self.glass_cache.as_ref().map(|c| c.key) == Some(key) {
+            return;
+        }
+
+        let rim_f = key.rim_pct as f32 / 100.0;
+        let frost_boost = match settings.glass_blur_preset {
+            GlassBlurPreset::Subtle => -0.02,
+            GlassBlurPreset::Clear => 0.0,
+            GlassBlurPreset::Frosted => 0.06,
+        };
+        let sheen_peak = (0.08 + rim_f * 0.22 + frost_boost).clamp(0.04, 0.38);
+        let [sr, sg, sb] = key.border_rgb;
+
+        let sheen_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(255, 255, 255, sheen_peak),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.38,
+                color: rgba(255, 255, 255, sheen_peak * 0.26),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.70,
+                color: rgba(255, 255, 255, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(255, 255, 255, sheen_peak * 0.16),
+            },
+        ];
+        let rim_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(255, 255, 255, (0.18 + rim_f * 0.56).clamp(0.0, 0.80)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.44,
+                color: rgba(255, 255, 255, (0.04 + rim_f * 0.10).clamp(0.0, 0.18)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.72,
+                color: rgba(255, 255, 255, (0.02 + rim_f * 0.07).clamp(0.0, 0.14)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(sr, sg, sb, (0.12 + rim_f * 0.38).clamp(0.0, 0.58)),
+            },
+        ];
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: D2D_POINT_2F { x: 0.0, y: 0.0 },
+            endPoint: D2D_POINT_2F { x: width.max(1.0), y: height.max(1.0) },
+        };
+
+        if let (Ok(sc), Ok(rc)) = (
+            self.rt.CreateGradientStopCollection(&sheen_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP),
+            self.rt.CreateGradientStopCollection(&rim_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP),
+        ) {
+            if let (Ok(sb_lg), Ok(rb_lg)) = (
+                self.rt.CreateLinearGradientBrush(&props, None, &sc),
+                self.rt.CreateLinearGradientBrush(&props, None, &rc),
+            ) {
+                if let (Ok(sheen_brush), Ok(rim_brush)) =
+                    (sb_lg.cast::<ID2D1Brush>(), rb_lg.cast::<ID2D1Brush>())
+                {
+                    self.glass_cache = Some(GlassBrushCache {
+                        key,
+                        sheen_brush,
+                        rim_brush,
+                    });
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_crescent(&self, cx: f32, cy: f32, rad: f32, color: D2D1_COLOR_F) {
+        if let Ok(geo) = self.d2d_factory.CreatePathGeometry() {
+            if let Ok(sink) = geo.Open() {
+                let start = D2D_POINT_2F { x: cx + rad * 0.32, y: cy - rad * 0.95 };
+                let end = D2D_POINT_2F { x: cx + rad * 0.95, y: cy + rad * 0.32 };
+                sink.BeginFigure(start, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: end,
+                    size: D2D_SIZE_F { width: rad, height: rad },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_LARGE,
+                });
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: start,
+                    size: D2D_SIZE_F { width: rad * 0.78, height: rad * 0.78 },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    self.brush.SetColor(&color);
+                    self.rt.FillGeometry(&geo, &self.brush, None);
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_upper_semicircle(
+        &self,
+        cx: f32,
+        cy: f32,
+        rad: f32,
+        filled: bool,
+        stroke_w: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        if let Ok(geo) = self.d2d_factory.CreatePathGeometry() {
+            if let Ok(sink) = geo.Open() {
+                let left = D2D_POINT_2F { x: cx - rad, y: cy };
+                let right = D2D_POINT_2F { x: cx + rad, y: cy };
+                sink.BeginFigure(
+                    left,
+                    if filled { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW },
+                );
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: right,
+                    size: D2D_SIZE_F { width: rad, height: rad },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.EndFigure(if filled { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+                if sink.Close().is_ok() {
+                    self.brush.SetColor(&color);
+                    if filled {
+                        self.rt.FillGeometry(&geo, &self.brush, None);
+                    } else {
+                        self.rt.DrawGeometry(&geo, &self.brush, stroke_w, None);
+                    }
+                }
+            }
+        }
+    }
+
     unsafe fn draw_prayer_icon(
         &self,
         prayer_idx: usize,
         cx: f32,
         cy: f32,
         size: f32,
-        bg_color: D2D1_COLOR_F,
         color: D2D1_COLOR_F,
     ) {
+        // Pure vector geometry avoids opaque cutout patches over Blur and Liquid Glass.
         let r = size * 0.34;
         self.brush.SetColor(&color);
         match prayer_idx {
             // Fajr: dawn crescent + horizon line
             0 => {
                 self.draw_line(cx - r * 1.4, cy + r * 0.8, cx + r * 1.4, cy + r * 0.8, 1.1, color);
-                self.brush.SetColor(&color);
-                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy - r * 0.15 }, radiusX: r * 0.85, radiusY: r * 0.85 }, &self.brush);
-                self.brush.SetColor(&bg_color);
-                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + r * 0.42, y: cy - r * 0.42 }, radiusX: r * 0.72, radiusY: r * 0.72 }, &self.brush);
+                self.draw_crescent(cx, cy - r * 0.15, r * 0.85, color);
             }
-            // Sunrise: half-sun rising above horizon
+            // Sunrise: filled half-sun rising above horizon
             1 => {
-                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy + r * 0.15 }, radiusX: r * 0.85, radiusY: r * 0.85 }, &self.brush);
-                self.brush.SetColor(&bg_color);
-                self.rt.FillRectangle(&to_d2d_rect(RectF::new(cx - r * 1.4, cy + r * 0.25, r * 2.8, r * 1.4)), &self.brush);
+                self.draw_upper_semicircle(cx, cy + r * 0.25, r * 0.82, true, 1.2, color);
                 self.draw_line(cx - r * 1.4, cy + r * 0.25, cx + r * 1.4, cy + r * 0.25, 1.2, color);
                 self.draw_line(cx, cy - r * 1.25, cx, cy - r * 0.85, 1.1, color);
             }
@@ -609,18 +814,14 @@ impl Renderer {
                 self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy - r * 0.1 }, radiusX: r * 0.72, radiusY: r * 0.72 }, &self.brush);
                 self.draw_line(cx - r * 1.35, cy + r * 0.95, cx + r * 1.35, cy + r * 0.95, 1.1, color);
             }
-            // Maghrib: sunset low on horizon
+            // Maghrib: sunset half-ring on horizon
             4 => {
-                self.rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy + r * 0.15 }, radiusX: r * 0.82, radiusY: r * 0.82 }, &self.brush, 1.2, None);
-                self.brush.SetColor(&bg_color);
-                self.rt.FillRectangle(&to_d2d_rect(RectF::new(cx - r * 1.4, cy + r * 0.35, r * 2.8, r * 1.2)), &self.brush);
+                self.draw_upper_semicircle(cx, cy + r * 0.35, r * 0.82, false, 1.2, color);
                 self.draw_line(cx - r * 1.4, cy + r * 0.35, cx + r * 1.4, cy + r * 0.35, 1.2, color);
             }
             // Isha: crescent moon
             _ => {
-                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r * 0.92, radiusY: r * 0.92 }, &self.brush);
-                self.brush.SetColor(&bg_color);
-                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + r * 0.45, y: cy - r * 0.25 }, radiusX: r * 0.78, radiusY: r * 0.78 }, &self.brush);
+                self.draw_crescent(cx, cy, r * 0.92, color);
             }
         }
     }
@@ -1586,31 +1787,68 @@ impl Renderer {
                 // Section 3: Background & Border
                 self.draw_section_heading(col_x, y, col_w, "Widget Background & Border");
                 y += 26.0;
-                let c3 = RectF::new(col_x, y, col_w, row_h * 6.0);
-                self.draw_card_uniform(state, c3, 6, row_h);
+                let is_glass = state.settings.surface_style == SurfaceStyle::LiquidGlass;
+                let card_rows = if is_glass { 8 } else { 6 };
+                let c3 = RectF::new(col_x, y, col_w, row_h * card_rows as f32);
+                self.draw_card_uniform(state, c3, card_rows, row_h);
 
-                let b0 = RectF::new(c3.x, y, col_w, row_h);
-                self.draw_row_labels(state, b0, "app-bg", "Background color", "Customize dark surface fill with a preset or HEX code.", 280.0);
+                let mut cy = y;
+                let b0 = RectF::new(c3.x, cy, col_w, row_h);
+                self.draw_row_labels(state, b0, "app-bg", "Background color", "Customize surface fill/tint with a preset or HEX code.", 280.0);
                 let bg_hex = state.bg_hex.clone();
                 let bg_rgb = state.settings.widget_bg_rgb;
                 self.draw_swatches(state, b0.right() - 128.0, b0.y + row_h * 0.5, &BG_SWATCHES, bg_rgb, ControlAction::SetBgSwatch);
                 self.draw_hex_box(state, RectF::new(b0.right() - 116.0, b0.y + row_h * 0.5 - 14.0, 100.0, 28.0), TextFieldId::BgHex, &bg_hex, bg_rgb);
+                cy += row_h;
 
-                let b1 = RectF::new(c3.x, y + row_h, col_w, row_h);
-                self.draw_row_labels(state, b1, "app-opacity", "Opacity / transparency", "Adjust translucency of the desktop prayer widget.", 220.0);
-                let op_lbl = format!("{}%", state.settings.widget_opacity);
-                self.draw_slider(state, b1.right() - 210.0, b1.y + row_h * 0.5, 140.0, state.settings.widget_opacity, 20, 100, &op_lbl, ControlAction::DragWidgetOpacity);
+                let bs = RectF::new(c3.x, cy, col_w, row_h);
+                self.draw_row_labels(state, bs, "app-blur", "Surface style", "Solid keeps flat tint; Blur adds DWM acrylic; Liquid Glass adds specular rim.", 295.0);
+                self.draw_segmented(state, bs.right() - 16.0, bs.y + row_h * 0.5, &[
+                    ("Solid", state.settings.surface_style == SurfaceStyle::Solid, ControlAction::SetSurfaceStyle(0)),
+                    ("Blur", state.settings.surface_style == SurfaceStyle::Blur, ControlAction::SetSurfaceStyle(1)),
+                    ("Liquid Glass", state.settings.surface_style == SurfaceStyle::LiquidGlass, ControlAction::SetSurfaceStyle(2)),
+                ]);
+                cy += row_h;
 
-                self.draw_toggle_row(state, c3.x, y + row_h * 2.0, col_w, row_h, "app-blur", "Blur / acrylic backdrop", "Enable DWM translucent blur behind the desktop widget.", state.settings.widget_blur_enabled, ControlAction::ToggleWidgetBlur);
+                if is_glass {
+                    let g0 = RectF::new(c3.x, cy, col_w, row_h);
+                    self.draw_row_labels(state, g0, "app-glass-tint", "Glass tint opacity", "Backdrop tint translucency; text and icons stay 100% opaque.", 220.0);
+                    let gt_lbl = format!("{}%", state.settings.glass_tint_opacity);
+                    self.draw_slider(state, g0.right() - 210.0, g0.y + row_h * 0.5, 140.0, state.settings.glass_tint_opacity, 5, 90, &gt_lbl, ControlAction::DragGlassTint);
+                    cy += row_h;
 
-                self.draw_toggle_row(state, c3.x, y + row_h * 3.0, col_w, row_h, "app-border", "Show border / stroke", "Draw a crisp rounded outline around the widget frame.", state.settings.widget_border_enabled, ControlAction::ToggleWidgetBorder);
+                    let g1 = RectF::new(c3.x, cy, col_w, row_h);
+                    self.draw_row_labels(state, g1, "app-glass-rim", "Rim highlight intensity", "Specular edge sheen and inner caustic bevel strength.", 220.0);
+                    let gr_lbl = format!("{}%", state.settings.glass_rim_intensity);
+                    self.draw_slider(state, g1.right() - 210.0, g1.y + row_h * 0.5, 140.0, state.settings.glass_rim_intensity, 0, 100, &gr_lbl, ControlAction::DragGlassRim);
+                    cy += row_h;
 
-                let b4 = RectF::new(c3.x, y + row_h * 4.0, col_w, row_h);
+                    let g2 = RectF::new(c3.x, cy, col_w, row_h);
+                    self.draw_row_labels(state, g2, "app-glass-blur", "Glass blur preset", "Switch between gentle Mica, clear Acrylic, or frosted glass.", 260.0);
+                    self.draw_segmented(state, g2.right() - 16.0, g2.y + row_h * 0.5, &[
+                        ("Subtle", state.settings.glass_blur_preset == GlassBlurPreset::Subtle, ControlAction::SetGlassBlurPreset(0)),
+                        ("Clear", state.settings.glass_blur_preset == GlassBlurPreset::Clear, ControlAction::SetGlassBlurPreset(1)),
+                        ("Frosted", state.settings.glass_blur_preset == GlassBlurPreset::Frosted, ControlAction::SetGlassBlurPreset(2)),
+                    ]);
+                    cy += row_h;
+                } else {
+                    let b1 = RectF::new(c3.x, cy, col_w, row_h);
+                    self.draw_row_labels(state, b1, "app-opacity", "Opacity / transparency", "Fade background surface only while keeping text and icons crisp.", 220.0);
+                    let op_lbl = format!("{}%", state.settings.widget_opacity);
+                    self.draw_slider(state, b1.right() - 210.0, b1.y + row_h * 0.5, 140.0, state.settings.widget_opacity, 20, 100, &op_lbl, ControlAction::DragWidgetOpacity);
+                    cy += row_h;
+                }
+
+                self.draw_toggle_row(state, c3.x, cy, col_w, row_h, "app-border", "Show border / stroke", "Draw a crisp rounded outline around the widget frame.", state.settings.widget_border_enabled, ControlAction::ToggleWidgetBorder);
+                cy += row_h;
+
+                let b4 = RectF::new(c3.x, cy, col_w, row_h);
                 self.draw_row_labels(state, b4, "app-bthick", "Border thickness", "Outline stroke width in pixels (0–4 px).", 220.0);
                 let bt_lbl = format!("{}px", state.settings.widget_border_thickness);
                 self.draw_slider(state, b4.right() - 210.0, b4.y + row_h * 0.5, 140.0, state.settings.widget_border_thickness, 0, 4, &bt_lbl, ControlAction::DragBorderThickness);
+                cy += row_h;
 
-                let b5 = RectF::new(c3.x, y + row_h * 5.0, col_w, row_h);
+                let b5 = RectF::new(c3.x, cy, col_w, row_h);
                 self.draw_row_labels(state, b5, "app-bcolor", "Border color", "Customize stroke color with a preset or HEX code.", 280.0);
                 let border_hex = state.border_hex.clone();
                 let border_rgb = state.settings.widget_border_rgb;
@@ -1844,26 +2082,96 @@ impl Renderer {
         let [ar, ag, ab] = settings.accent_rgb;
         let [br, bg_g, bb] = settings.widget_bg_rgb;
         let [sr, sg, sb] = settings.widget_border_rgb;
-        let bg_color = rgba(br, bg_g, bb, 1.0);
         let pad = settings.widget_padding.clamp(6, 28) as f32;
         let gap = settings.widget_item_spacing.clamp(0, 14) as f32;
         let radius = settings.widget_corner_radius.clamp(0, 24) as f32;
         let scale = (settings.widget_text_scale as f32 / 100.0).clamp(0.75, 1.40);
         let tracking = settings.widget_letter_spacing as f32 / 10.0;
+        let is_glass = settings.surface_style == SurfaceStyle::LiquidGlass;
+        let outer_rect = RectF::new(0.0, 0.0, width.max(1.0), height.max(1.0));
+
+        if is_glass {
+            self.ensure_glass_cache(width, height, settings);
+        } else {
+            self.glass_cache = None;
+        }
 
         self.rt.BeginDraw();
-        self.rt.Clear(Some(&bg_color));
+        // Clear to fully transparent so DWM backdrop shows cleanly and opacity only fades the surface fill.
+        self.rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
 
-        // Optional outer border / stroke
-        if settings.widget_border_enabled && settings.widget_border_thickness > 0 {
-            let bw = settings.widget_border_thickness.clamp(0, 4) as f32;
-            let inset = bw * 0.5;
-            self.stroke_round(
-                RectF::new(inset, inset, (width - bw).max(1.0), (height - bw).max(1.0)),
-                (radius - inset).max(0.0),
-                bw,
-                rgba(sr, sg, sb, 0.24),
-            );
+        match settings.surface_style {
+            SurfaceStyle::LiquidGlass => {
+                let frost_tint = match settings.glass_blur_preset {
+                    GlassBlurPreset::Subtle => -0.08,
+                    GlassBlurPreset::Clear => 0.0,
+                    GlassBlurPreset::Frosted => 0.14,
+                };
+                let tint_alpha = (settings.glass_tint_opacity.clamp(5, 90) as f32 / 100.0
+                    + frost_tint)
+                    .clamp(0.05, 0.92);
+                let rim_f = settings.glass_rim_intensity.clamp(0, 100) as f32 / 100.0;
+
+                // Layer 1: Base translucent tint
+                self.fill_round(outer_rect, radius, rgba(br, bg_g, bb, tint_alpha));
+
+                if let Some(cache) = &self.glass_cache {
+                    let outer_rr = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(outer_rect),
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    // Layer 2: Soft diagonal specular sheen
+                    self.rt.FillRoundedRectangle(&outer_rr, &cache.sheen_brush);
+
+                    // Layer 3: Subtle inner refraction/bevel caustic rim
+                    let inner_rect = RectF::new(
+                        1.5,
+                        1.5,
+                        (width - 3.0).max(1.0),
+                        (height - 3.0).max(1.0),
+                    );
+                    let inner_rr = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(inner_rect),
+                        radiusX: (radius - 1.5).max(0.0),
+                        radiusY: (radius - 1.5).max(0.0),
+                    };
+                    self.rt.DrawRoundedRectangle(&inner_rr, &cache.rim_brush, 1.0, None);
+                }
+
+                // Layer 4: Outer hairline or user-configured border
+                if settings.widget_border_enabled && settings.widget_border_thickness > 0 {
+                    let bw = settings.widget_border_thickness.clamp(0, 4) as f32;
+                    let inset = bw * 0.5;
+                    self.stroke_round(
+                        RectF::new(inset, inset, (width - bw).max(1.0), (height - bw).max(1.0)),
+                        (radius - inset).max(0.0),
+                        bw,
+                        rgba(sr, sg, sb, 0.30),
+                    );
+                } else {
+                    self.stroke_round(
+                        RectF::new(0.5, 0.5, (width - 1.0).max(1.0), (height - 1.0).max(1.0)),
+                        (radius - 0.5).max(0.0),
+                        0.85,
+                        rgba(255, 255, 255, 0.10 + rim_f * 0.16),
+                    );
+                }
+            }
+            SurfaceStyle::Blur | SurfaceStyle::Solid => {
+                let surface_alpha = settings.widget_opacity.clamp(20, 100) as f32 / 100.0;
+                self.fill_round(outer_rect, radius, rgba(br, bg_g, bb, surface_alpha));
+                if settings.widget_border_enabled && settings.widget_border_thickness > 0 {
+                    let bw = settings.widget_border_thickness.clamp(0, 4) as f32;
+                    let inset = bw * 0.5;
+                    self.stroke_round(
+                        RectF::new(inset, inset, (width - bw).max(1.0), (height - bw).max(1.0)),
+                        (radius - inset).max(0.0),
+                        bw,
+                        rgba(sr, sg, sb, 0.24),
+                    );
+                }
+            }
         }
 
         let next_idx = schedule.next_index;
@@ -1881,7 +2189,6 @@ impl Renderer {
                         x + 8.0 * scale,
                         cy,
                         15.0 * scale,
-                        bg_color,
                         rgba(ar, ag, ab, 1.0),
                     );
                     x += 22.0 * scale;
@@ -1898,34 +2205,42 @@ impl Renderer {
                     x += 14.0;
                 }
                 if settings.show_prayer_names {
+                    let name_w = if settings.show_arabic_names {
+                        126.0 * scale
+                    } else {
+                        74.0 * scale
+                    };
                     let lbl = if settings.show_arabic_names {
                         format!("{} {}", next_name, PRAYER_ARABIC[next_idx])
                     } else {
                         next_name.to_string()
                     };
-                    self.draw_text_tracked(
+                    self.draw_w_text(
                         &lbl,
-                        RectF::new(x, 0.0, 110.0 * scale, height),
+                        RectF::new(x, 0.0, (name_w - 4.0).max(36.0), height),
                         &self.fmt_w_body,
                         rgba(255, 255, 255, 1.0),
                         tracking,
+                        is_glass,
                     );
-                    x += if settings.show_arabic_names { 104.0 * scale } else { 68.0 * scale };
+                    x += name_w;
                 }
-                self.draw_text_tracked(
+                self.draw_w_text(
                     &next_time,
-                    RectF::new(x, 0.0, 82.0 * scale, height),
+                    RectF::new(x, 0.0, 78.0 * scale, height),
                     &self.fmt_w_body,
                     rgba(ar, ag, ab, 1.0),
                     tracking,
+                    is_glass,
                 );
                 if settings.show_countdown {
-                    self.draw_text_tracked(
+                    self.draw_w_text(
                         &format!("in {}", cd),
-                        RectF::new(width - pad - 96.0 * scale, 0.0, 96.0 * scale, height),
+                        RectF::new(width - pad - 108.0 * scale, 0.0, 108.0 * scale, height),
                         &self.fmt_w_small_right,
-                        rgba(182, 188, 200, 1.0),
+                        rgba(206, 212, 224, 1.0),
                         tracking,
+                        is_glass,
                     );
                 }
                 return self.rt.EndDraw(None, None);
@@ -1933,26 +2248,33 @@ impl Renderer {
             WidgetLayout::Horizontal => {
                 let mut cur_x = pad;
                 if settings.show_city_header || settings.show_countdown {
-                    let block_w = 114.0 * scale;
+                    let block_w = 116.0 * scale;
                     if settings.show_city_header {
-                        self.draw_text_tracked(
+                        self.draw_w_text(
                             &settings.city_name,
                             RectF::new(cur_x, pad, block_w, 18.0 * scale),
                             &self.fmt_w_city,
-                            rgba(176, 182, 194, 1.0),
+                            rgba(200, 206, 218, 1.0),
                             tracking,
+                            is_glass,
                         );
                     }
                     if settings.show_countdown {
-                        self.draw_text_tracked(
+                        let cd_y = if settings.show_city_header {
+                            pad + 20.0 * scale
+                        } else {
+                            pad + 4.0 * scale
+                        };
+                        self.draw_w_text(
                             &format!("Next: {}", cd),
-                            RectF::new(cur_x, pad + 20.0 * scale, block_w, 20.0 * scale),
+                            RectF::new(cur_x, cd_y, block_w, 20.0 * scale),
                             &self.fmt_w_body,
                             rgba(ar, ag, ab, 1.0),
                             tracking,
+                            is_glass,
                         );
                         let bar = RectF::new(cur_x, height - pad - 3.0, block_w, 3.0);
-                        self.fill_round(bar, 1.5, rgba(255, 255, 255, 0.12));
+                        self.fill_round(bar, 1.5, rgba(255, 255, 255, 0.14));
                         self.fill_round(
                             RectF::new(bar.x, bar.y, bar.w * schedule.progress, 3.0),
                             1.5,
@@ -1966,7 +2288,7 @@ impl Renderer {
                         cur_x - 6.0,
                         height - pad,
                         1.0,
-                        rgba(255, 255, 255, 0.08),
+                        rgba(255, 255, 255, if is_glass { 0.14 } else { 0.08 }),
                     );
                 }
 
@@ -1980,31 +2302,19 @@ impl Renderer {
                     }
                     let is_next = i == next_idx;
                     let cell_r = RectF::new(cur_x, pad, cell_w, cell_h);
-                    let cell_bg = if is_next {
-                        rgba(
-                            (br as f32 * 0.78 + ar as f32 * 0.22) as u8,
-                            (bg_g as f32 * 0.78 + ag as f32 * 0.22) as u8,
-                            (bb as f32 * 0.78 + ab as f32 * 0.22) as u8,
-                            1.0,
-                        )
-                    } else {
-                        bg_color
-                    };
                     if is_next {
-                        self.fill_round(cell_r, (radius * 0.55).clamp(4.0, 10.0), rgba(ar, ag, ab, 0.22));
+                        self.fill_round(cell_r, (radius * 0.55).clamp(4.0, 10.0), rgba(ar, ag, ab, 0.24));
                     }
-                    let top_y = cell_r.y + 4.0 * scale;
                     if settings.show_prayer_icons {
                         self.draw_prayer_icon(
                             i,
                             cell_r.x + cell_r.w * 0.5,
-                            top_y + 7.0 * scale,
-                            13.0 * scale,
-                            cell_bg,
+                            cell_r.y + 11.0 * scale,
+                            13.5 * scale,
                             if is_next {
                                 rgba(ar, ag, ab, 1.0)
                             } else {
-                                rgba(168, 174, 188, 1.0)
+                                rgba(196, 202, 214, 1.0)
                             },
                         );
                     }
@@ -2015,33 +2325,35 @@ impl Renderer {
                             PRAYER_NAMES[i].to_string()
                         };
                         let name_y = if settings.show_prayer_icons {
-                            cell_r.y + cell_h * 0.36
+                            cell_r.y + 22.0 * scale
                         } else {
-                            cell_r.y + cell_h * 0.14
+                            cell_r.y + 5.0 * scale
                         };
-                        self.draw_text_tracked(
+                        self.draw_w_text(
                             &lbl,
-                            RectF::new(cell_r.x + 2.0, name_y, cell_w - 4.0, 16.0 * scale),
+                            RectF::new(cell_r.x + 3.0, name_y, (cell_w - 6.0).max(20.0), 19.0 * scale),
                             &self.fmt_w_small_center,
                             if is_next {
                                 rgba(255, 255, 255, 1.0)
                             } else {
-                                rgba(190, 196, 208, 1.0)
+                                rgba(212, 218, 228, 1.0)
                             },
                             tracking,
+                            is_glass,
                         );
                     }
                     let tstr = format_minutes(schedule.minutes[i], settings.clock_format);
-                    self.draw_text_tracked(
+                    self.draw_w_text(
                         &tstr,
-                        RectF::new(cell_r.x + 2.0, cell_r.bottom() - 18.0 * scale, cell_w - 4.0, 16.0 * scale),
+                        RectF::new(cell_r.x + 2.0, cell_r.bottom() - 20.0 * scale, (cell_w - 4.0).max(20.0), 18.0 * scale),
                         &self.fmt_w_small_center,
                         if is_next {
                             rgba(ar, ag, ab, 1.0)
                         } else {
-                            rgba(160, 166, 178, 1.0)
+                            rgba(186, 192, 204, 1.0)
                         },
                         tracking,
+                        is_glass,
                     );
                     cur_x += cell_w + gap;
                 }
@@ -2052,18 +2364,21 @@ impl Renderer {
                 let inner_w = (width - pad * 2.0).max(80.0);
 
                 if settings.show_city_header {
-                    self.draw_text_tracked(
+                    self.draw_w_text(
                         &settings.city_name,
                         RectF::new(pad, cur_y, inner_w - 22.0, 18.0 * scale),
                         &self.fmt_w_city,
-                        rgba(176, 182, 194, 1.0),
+                        rgba(200, 206, 218, 1.0),
                         tracking,
+                        is_glass,
                     );
-                    self.draw_text(
+                    self.draw_w_text(
                         "\u{22EE}",
                         RectF::new(width - pad - 18.0, cur_y - 2.0, 18.0, 20.0 * scale),
                         &self.fmt_w_body_center,
-                        rgba(128, 134, 146, 0.9),
+                        rgba(168, 174, 188, 0.95),
+                        0.0,
+                        is_glass,
                     );
                     cur_y += 22.0 * scale;
                     self.draw_line(
@@ -2072,37 +2387,40 @@ impl Renderer {
                         width - pad,
                         cur_y,
                         1.0,
-                        rgba(255, 255, 255, 0.08),
+                        rgba(255, 255, 255, if is_glass { 0.14 } else { 0.08 }),
                     );
                     cur_y += 6.0 * scale;
                 }
 
                 if settings.show_countdown {
-                    self.draw_text_tracked(
+                    self.draw_w_text(
                         "Next prayer",
                         RectF::new(pad, cur_y, inner_w * 0.6, 14.0 * scale),
                         &self.fmt_w_small,
-                        rgba(148, 155, 168, 1.0),
+                        rgba(182, 188, 202, 1.0),
                         tracking,
+                        is_glass,
                     );
                     cur_y += 14.0 * scale;
-                    self.draw_text_tracked(
+                    self.draw_w_text(
                         next_name,
                         RectF::new(pad, cur_y, inner_w * 0.6, 26.0 * scale),
                         &self.fmt_w_hero,
                         rgba(255, 255, 255, 1.0),
                         tracking,
+                        is_glass,
                     );
-                    self.draw_text_tracked(
+                    self.draw_w_text(
                         &cd,
                         RectF::new(width - pad - 102.0 * scale, cur_y + 4.0 * scale, 102.0 * scale, 20.0 * scale),
                         &self.fmt_w_body_right,
                         rgba(ar, ag, ab, 1.0),
                         tracking,
+                        is_glass,
                     );
                     cur_y += 30.0 * scale;
                     let bar = RectF::new(pad, cur_y, inner_w, 3.0);
-                    self.fill_round(bar, 1.5, rgba(255, 255, 255, 0.10));
+                    self.fill_round(bar, 1.5, rgba(255, 255, 255, 0.14));
                     self.fill_round(
                         RectF::new(bar.x, bar.y, bar.w * schedule.progress, 3.0),
                         1.5,
@@ -2123,31 +2441,20 @@ impl Renderer {
                     let is_next = i == next_idx;
                     let rr = RectF::new(pad - 4.0, cur_y, inner_w + 8.0, row_h);
                     if is_next {
-                        self.fill_round(rr, highlight_r, rgba(ar, ag, ab, 0.22));
+                        self.fill_round(rr, highlight_r, rgba(ar, ag, ab, 0.24));
                     }
 
                     let mut tx = pad + 4.0;
                     if settings.show_prayer_icons {
-                        let row_bg = if is_next {
-                            rgba(
-                                (br as f32 * 0.78 + ar as f32 * 0.22) as u8,
-                                (bg_g as f32 * 0.78 + ag as f32 * 0.22) as u8,
-                                (bb as f32 * 0.78 + ab as f32 * 0.22) as u8,
-                                1.0,
-                            )
-                        } else {
-                            bg_color
-                        };
                         self.draw_prayer_icon(
                             i,
                             tx + 6.0 * scale,
                             cur_y + row_h * 0.5,
                             13.0 * scale,
-                            row_bg,
                             if is_next {
                                 rgba(ar, ag, ab, 1.0)
                             } else {
-                                rgba(168, 174, 188, 1.0)
+                                rgba(196, 202, 214, 1.0)
                             },
                         );
                         tx += 20.0 * scale;
@@ -2159,30 +2466,32 @@ impl Renderer {
                         } else {
                             PRAYER_NAMES[i].to_string()
                         };
-                        self.draw_text_tracked(
+                        self.draw_w_text(
                             &label,
                             RectF::new(tx, cur_y, (width - pad - tx - 72.0 * scale).max(40.0), row_h),
                             &self.fmt_w_small,
                             if is_next {
                                 rgba(255, 255, 255, 1.0)
                             } else {
-                                rgba(206, 210, 218, 1.0)
+                                rgba(224, 228, 236, 1.0)
                             },
                             tracking,
+                            is_glass,
                         );
                     }
 
                     let tstr = format_minutes(schedule.minutes[i], settings.clock_format);
-                    self.draw_text_tracked(
+                    self.draw_w_text(
                         &tstr,
                         RectF::new(width - pad - 82.0 * scale, cur_y, 78.0 * scale, row_h),
                         &self.fmt_w_small_right,
                         if is_next {
                             rgba(255, 255, 255, 1.0)
                         } else {
-                            rgba(160, 166, 178, 1.0)
+                            rgba(186, 192, 204, 1.0)
                         },
                         tracking,
+                        is_glass,
                     );
                     cur_y += row_h + gap;
                 }
