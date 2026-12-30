@@ -25,6 +25,11 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          const srcSalahDesk = path.resolve(__dirname, 'salahdesk');
+          const distSalahDesk = path.resolve(distDir, 'salahdesk');
+          if (fs.existsSync(distDir) && fs.existsSync(srcSalahDesk)) {
+            fs.cpSync(srcSalahDesk, distSalahDesk, {recursive: true, force: true});
+          }
         },
       },
     ],

@@ -6,7 +6,7 @@ description = "Native Windows SalahDesk settings application built with Win32, D
 
 [[bin]]
 name = "salahdesk-settings"
-path = "src-rust/main.rs"
+path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
