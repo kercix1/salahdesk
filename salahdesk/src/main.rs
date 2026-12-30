@@ -230,8 +230,8 @@ unsafe fn handle_action(hwnd: HWND, data: &mut WindowData, action: ControlAction
         ControlAction::CycleCity => {
             let next = (s.city_index + 1) % CITY_PRESETS.len();
             s.apply_city_preset(next);
-            data.state
-                .show_toast(format!("Location set to {}", s.city_name));
+            let city = s.city_name.clone();
+            data.state.show_toast(format!("Location set to {}", city));
         }
         ControlAction::ToggleAutoDetect => s.auto_detect_location = !s.auto_detect_location,
         ControlAction::StepLatitude(d) => s.latitude = (s.latitude + d as f64 * 0.5).clamp(-90.0, 90.0),
@@ -279,7 +279,8 @@ unsafe fn handle_action(hwnd: HWND, data: &mut WindowData, action: ControlAction
         }
         ControlAction::TogglePortableConfig => {
             s.portable_config_mode = !s.portable_config_mode;
-            data.state.show_toast(if s.portable_config_mode {
+            let portable = s.portable_config_mode;
+            data.state.show_toast(if portable {
                 "Portable config mode enabled"
             } else {
                 "Using AppData configuration"

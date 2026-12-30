@@ -8,7 +8,7 @@ use crate::settings::{
 };
 use crate::ui::{ControlAction, HitRegion, RectF, SEARCH_INDEX};
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{HWND, SYSTEMTIME};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -604,8 +604,7 @@ impl Renderer {
     pub unsafe fn render(&self, state: &mut AppState, width: f32, height: f32) -> Result<()> {
         state.hits.clear();
 
-        let mut st = SYSTEMTIME::default();
-        GetLocalTime(&mut st);
+        let st = GetLocalTime();
         let schedule = calculate_schedule(
             &state.settings,
             st.wYear as i32,
