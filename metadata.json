@@ -1,0 +1,6 @@
+{
+  "name": "SalahDesk Settings",
+  "description": "Desktop prayer times settings interface with dark charcoal window chrome, live astronomical schedule calculations, custom controls, and persistent local preferences.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
