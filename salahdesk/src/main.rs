@@ -7,50 +7,61 @@ mod ui;
 
 use crate::renderer::{AppState, Renderer, CAPTION_BTN_W, TITLEBAR_H};
 use crate::settings::{
-    AsrMethod, BackdropMaterial, ClockFormat, CornerStyle, DensityMode, DisplayMode, PageId,
-    ScreenCorner, Settings, ACCENT_SWATCHES, CITY_PRESETS, LANGUAGES,
+    parse_hex_rgb, rgb_to_hex, AsrMethod, BackdropMaterial, ClockFormat, DensityMode, PageId,
+    ScreenCorner, Settings, WidgetLayout, ACCENT_SWATCHES, BG_SWATCHES, BORDER_SWATCHES,
+    CITY_PRESETS, FONT_FAMILIES, LANGUAGES,
 };
-use crate::ui::ControlAction;
+use crate::ui::{ControlAction, RectF, TextFieldId};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
     DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::SetProcessWorkingSetSize;
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
-    VK_MENU, VK_RIGHT, VK_UP,
+    VK_MENU, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    IsZoomed, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, GWL_EXSTYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_VISIBLE,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsZoomed, KillTimer,
+    LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    CW_USEDEFAULT, GWLP_HWNDPARENT, GWLP_USERDATA, GWL_EXSTYLE, HICON, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, LR_DEFAULTCOLOR, LWA_ALPHA, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_RESTORE, SET_WINDOW_POS_FLAGS, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 
 const TIMER_TICK_ID: usize = 1;
@@ -59,22 +70,29 @@ const ID_TRAY_ICON: u32 = 1;
 
 const IDM_OPEN_SETTINGS: usize = 1001;
 const IDM_TOGGLE_WIDGET: usize = 1002;
-const IDM_ALWAYS_ON_TOP: usize = 1003;
-const IDM_LOCK_POSITION: usize = 1004;
-const IDM_RESET_POS: usize = 1005;
-const IDM_EXIT: usize = 1006;
+const IDM_LOCK_POSITION: usize = 1003;
+const IDM_RESET_POS: usize = 1004;
+const IDM_EXIT: usize = 1005;
+
+const EMBEDDED_ICO: &[u8] = include_bytes!("../assets/salahdesk.ico");
 
 struct SharedCtx {
     state: RefCell<AppState>,
+    instance: HMODULE,
+    icon_big: HICON,
+    icon_small: HICON,
     widget_hwnd: Cell<HWND>,
     settings_hwnd: Cell<HWND>,
     widget_dpi: Cell<f32>,
     settings_dpi: Cell<f32>,
+    timer_interval_ms: Cell<u32>,
+    trim_counter: Cell<u32>,
 }
 
 struct WidgetWinData {
     ctx: Rc<SharedCtx>,
     renderer: Renderer,
+    dragging: bool,
 }
 
 struct SettingsWinData {
@@ -86,7 +104,73 @@ fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-unsafe fn apply_dwm(hwnd: HWND, settings: &Settings, use_backdrop: bool) {
+unsafe fn trim_working_set() {
+    let proc = GetCurrentProcess();
+    let _ = K32EmptyWorkingSet(proc);
+    let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+}
+
+unsafe fn load_ico_from_bytes(target_px: i32) -> Option<HICON> {
+    if EMBEDDED_ICO.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([EMBEDDED_ICO[4], EMBEDDED_ICO[5]]) as usize;
+    if count == 0 || EMBEDDED_ICO.len() < 6 + count * 16 {
+        return None;
+    }
+    let mut best: Option<(i32, usize, usize)> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let w = if EMBEDDED_ICO[base] == 0 {
+            256
+        } else {
+            EMBEDDED_ICO[base] as i32
+        };
+        let len = u32::from_le_bytes([
+            EMBEDDED_ICO[base + 8],
+            EMBEDDED_ICO[base + 9],
+            EMBEDDED_ICO[base + 10],
+            EMBEDDED_ICO[base + 11],
+        ]) as usize;
+        let off = u32::from_le_bytes([
+            EMBEDDED_ICO[base + 12],
+            EMBEDDED_ICO[base + 13],
+            EMBEDDED_ICO[base + 14],
+            EMBEDDED_ICO[base + 15],
+        ]) as usize;
+        if off + len > EMBEDDED_ICO.len() {
+            continue;
+        }
+        let diff = (w - target_px).abs();
+        if best.map(|(bd, _, _)| diff < bd).unwrap_or(true) {
+            best = Some((diff, off, len));
+        }
+    }
+    let (_, off, len) = best?;
+    CreateIconFromResourceEx(
+        &EMBEDDED_ICO[off..off + len],
+        true,
+        0x0003_0000,
+        target_px,
+        target_px,
+        LR_DEFAULTCOLOR,
+    )
+    .ok()
+}
+
+unsafe fn load_app_icon(instance: HMODULE, target_px: i32) -> HICON {
+    if let Ok(h) = LoadIconW(HINSTANCE(instance.0), PCWSTR(1 as *const u16)) {
+        if !h.0.is_null() {
+            return h;
+        }
+    }
+    if let Some(h) = load_ico_from_bytes(target_px) {
+        return h;
+    }
+    LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+}
+
+unsafe fn apply_dwm_settings(hwnd: HWND, settings: &Settings) {
     let dark = BOOL(1);
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -107,19 +191,17 @@ unsafe fn apply_dwm(hwnd: HWND, settings: &Settings, use_backdrop: bool) {
         std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
     );
 
-    if use_backdrop {
-        let backdrop: DWM_SYSTEMBACKDROP_TYPE = match settings.backdrop_material {
-            BackdropMaterial::Mica => DWMSBT_MAINWINDOW,
-            BackdropMaterial::Acrylic => DWMSBT_TRANSIENTWINDOW,
-            BackdropMaterial::Solid => DWMSBT_NONE,
-        };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const _ as *const _,
-            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        );
-    }
+    let backdrop: DWM_SYSTEMBACKDROP_TYPE = match settings.backdrop_material {
+        BackdropMaterial::Mica => DWMSBT_MAINWINDOW,
+        BackdropMaterial::Acrylic => DWMSBT_TRANSIENTWINDOW,
+        BackdropMaterial::Solid => DWMSBT_NONE,
+    };
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        &backdrop as *const _ as *const _,
+        std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+    );
 
     let margins = MARGINS {
         cxLeftWidth: 1,
@@ -128,6 +210,54 @@ unsafe fn apply_dwm(hwnd: HWND, settings: &Settings, use_backdrop: bool) {
         cyBottomHeight: 1,
     };
     let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+}
+
+unsafe fn apply_dwm_widget(hwnd: HWND, settings: &Settings) {
+    let dark = BOOL(1);
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark as *const _ as *const _,
+        std::mem::size_of::<BOOL>() as u32,
+    );
+
+    let corners: DWM_WINDOW_CORNER_PREFERENCE = if settings.widget_corner_radius >= 6 && settings.dwm_rounded_corners {
+        DWMWCP_ROUND
+    } else {
+        DWMWCP_DONOTROUND
+    };
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corners as *const _ as *const _,
+        std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+    );
+
+    let backdrop: DWM_SYSTEMBACKDROP_TYPE = if settings.widget_blur_enabled {
+        DWMSBT_TRANSIENTWINDOW
+    } else {
+        DWMSBT_NONE
+    };
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        &backdrop as *const _ as *const _,
+        std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+    );
+}
+
+unsafe fn update_widget_timer(ctx: &SharedCtx) {
+    let wh = ctx.widget_hwnd.get();
+    if wh.0.is_null() {
+        return;
+    }
+    let show_sec = ctx.state.borrow().settings.show_seconds;
+    let settings_open = !ctx.settings_hwnd.get().0.is_null();
+    let desired = if show_sec || settings_open { 1000 } else { 15_000 };
+    if ctx.timer_interval_ms.get() != desired {
+        SetTimer(wh, TIMER_TICK_ID, desired, None);
+        ctx.timer_interval_ms.set(desired);
+    }
 }
 
 unsafe fn compute_widget_rect(settings: &Settings, dpi: f32) -> (i32, i32, i32, i32) {
@@ -156,6 +286,17 @@ unsafe fn compute_widget_rect(settings: &Settings, dpi: f32) -> (i32, i32, i32, 
     (x, y, pw, ph)
 }
 
+unsafe fn attach_to_desktop_layer(widget_hwnd: HWND) {
+    // Setting Progman as the owner (GWLP_HWNDPARENT) keeps the widget visible
+    // during Win+D (Show Desktop) while preserving WS_EX_LAYERED alpha and
+    // keeping it strictly behind normal windows (never WS_EX_TOPMOST).
+    if let Ok(progman) = FindWindowW(w!("Progman"), None) {
+        if !progman.0.is_null() {
+            SetWindowLongPtrW(widget_hwnd, GWLP_HWNDPARENT, progman.0 as isize);
+        }
+    }
+}
+
 unsafe fn sync_widget_window(ctx: &SharedCtx, reposition: bool) {
     let wh = ctx.widget_hwnd.get();
     if wh.0.is_null() {
@@ -167,78 +308,136 @@ unsafe fn sync_widget_window(ctx: &SharedCtx, reposition: bool) {
 
     let (x, y, pw, ph) = compute_widget_rect(&settings, dpi);
 
-    // Update extended styles (always layered, optional click-through)
+    // Ensure layered + toolwindow, NEVER topmost.
     let mut ex = GetWindowLongPtrW(wh, GWL_EXSTYLE) as u32;
     ex |= WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0;
-    if settings.click_through {
-        ex |= WS_EX_TRANSPARENT.0;
-    } else {
-        ex &= !WS_EX_TRANSPARENT.0;
-    }
+    ex &= !windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST.0;
     SetWindowLongPtrW(wh, GWL_EXSTYLE, ex as isize);
 
-    let alpha = ((settings.widget_opacity.clamp(45, 100) as f32 / 100.0) * 255.0).round() as u8;
+    let alpha = ((settings.widget_opacity.clamp(20, 100) as f32 / 100.0) * 255.0).round() as u8;
     let _ = SetLayeredWindowAttributes(wh, COLORREF(0), alpha, LWA_ALPHA);
 
-    let z_order = if settings.always_on_top {
-        HWND_TOPMOST
-    } else {
-        HWND_NOTOPMOST
-    };
-
     if reposition {
-        let _ = SetWindowPos(wh, z_order, x, y, pw, ph, SWP_NOACTIVATE);
+        let _ = SetWindowPos(wh, HWND_BOTTOM, x, y, pw, ph, SWP_NOACTIVATE);
     } else {
-        let _ = SetWindowPos(wh, z_order, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(wh, HWND_BOTTOM, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOACTIVATE);
     }
 
-    apply_dwm(wh, &settings, false);
+    apply_dwm_widget(wh, &settings);
 
-    let visible = settings.show_widget_preview && settings.display_mode != DisplayMode::TrayOnly;
-    let _ = ShowWindow(wh, if visible { SW_SHOW } else { SW_HIDE });
+    let _ = ShowWindow(wh, if settings.show_widget { SW_SHOW } else { SW_HIDE });
     let _ = InvalidateRect(wh, None, false);
+    update_widget_timer(ctx);
 }
 
-unsafe fn open_settings_window(ctx: &SharedCtx) {
+unsafe fn open_settings_window(ctx: &Rc<SharedCtx>) {
+    let existing = ctx.settings_hwnd.get();
+    if !existing.0.is_null() {
+        let _ = ShowWindow(existing, SW_RESTORE);
+        let _ = SetForegroundWindow(existing);
+        let _ = InvalidateRect(existing, None, false);
+        return;
+    }
+
+    let settings = ctx.state.borrow().settings.clone();
+    // WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+    // intentionally omits WS_CAPTION so Windows never renders a duplicate title bar.
+    let Ok(hwnd) = CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        w!("salahdesk_settings_class"),
+        w!("salahdesk"),
+        WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        1220,
+        780,
+        None,
+        None,
+        ctx.instance,
+        None,
+    ) else {
+        return;
+    };
+
+    let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(ctx.icon_big.0 as isize));
+    let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(ctx.icon_small.0 as isize));
+
+    let sw = GetSystemMetrics(SM_CXSCREEN);
+    let sh = GetSystemMetrics(SM_CYSCREEN);
+    let s_dpi = GetDpiForWindow(hwnd).max(96) as f32;
+    ctx.settings_dpi.set(s_dpi);
+    let scale = s_dpi / 96.0;
+    let w_px = (1180.0 * scale).round() as i32;
+    let h_px = (760.0 * scale).round() as i32;
+    let cx = ((sw - w_px) / 2).max(20);
+    let cy = ((sh - h_px) / 2).max(20);
+    let _ = SetWindowPos(hwnd, HWND::default(), cx, cy, w_px, h_px, SET_WINDOW_POS_FLAGS(SWP_NOZORDER.0));
+
+    apply_dwm_settings(hwnd, &settings);
+
+    let mut src = RECT::default();
+    let _ = GetClientRect(hwnd, &mut src);
+    let Ok(renderer) = Renderer::new(
+        hwnd,
+        (src.right - src.left).max(1) as u32,
+        (src.bottom - src.top).max(1) as u32,
+        s_dpi,
+        &settings,
+    ) else {
+        let _ = DestroyWindow(hwnd);
+        return;
+    };
+
+    let data = Box::new(SettingsWinData {
+        ctx: Rc::clone(ctx),
+        renderer,
+    });
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as isize);
+    ctx.settings_hwnd.set(hwnd);
+    ctx.state.borrow_mut().sync_hex_fields();
+
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = InvalidateRect(hwnd, None, false);
+    update_widget_timer(ctx);
+}
+
+unsafe fn destroy_settings_window(ctx: &Rc<SharedCtx>) {
     let sh = ctx.settings_hwnd.get();
     if sh.0.is_null() {
         return;
     }
-    let _ = ShowWindow(sh, SW_RESTORE);
-    let _ = SetForegroundWindow(sh);
-    let _ = InvalidateRect(sh, None, false);
+    {
+        let mut st = ctx.state.borrow_mut();
+        st.focused_field = None;
+        st.dragging_slider = None;
+        st.settings.save();
+    }
+    ctx.settings_hwnd.set(HWND::default());
+    let _ = DestroyWindow(sh);
+    update_widget_timer(ctx);
+    trim_working_set();
 }
 
-unsafe fn show_context_menu(anchor_hwnd: HWND, ctx: &SharedCtx) {
+unsafe fn show_context_menu(anchor_hwnd: HWND, ctx: &Rc<SharedCtx>) {
     let Ok(hmenu) = CreatePopupMenu() else {
         return;
     };
 
-    let (widget_visible, always_top, locked) = {
+    let (widget_visible, locked) = {
         let st = ctx.state.borrow();
-        (
-            st.settings.show_widget_preview && st.settings.display_mode != DisplayMode::TrayOnly,
-            st.settings.always_on_top,
-            st.settings.lock_position,
-        )
+        (st.settings.show_widget, st.settings.lock_position)
     };
 
     let lbl_settings = wide_null("Settings...");
     let lbl_toggle = wide_null(if widget_visible { "Hide Widget" } else { "Show Widget" });
-    let lbl_top = wide_null("Always on Top");
     let lbl_lock = wide_null("Lock Position");
     let lbl_reset = wide_null("Reset Widget Position");
-    let lbl_exit = wide_null("Exit SalahDesk");
+    let lbl_exit = wide_null("Exit salahdesk");
 
     let _ = AppendMenuW(hmenu, MF_STRING, IDM_OPEN_SETTINGS, PCWSTR(lbl_settings.as_ptr()));
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(hmenu, MF_STRING, IDM_TOGGLE_WIDGET, PCWSTR(lbl_toggle.as_ptr()));
-    let _ = AppendMenuW(
-        hmenu,
-        MF_STRING | if always_top { MF_CHECKED } else { MF_UNCHECKED },
-        IDM_ALWAYS_ON_TOP,
-        PCWSTR(lbl_top.as_ptr()),
-    );
     let _ = AppendMenuW(
         hmenu,
         MF_STRING | if locked { MF_CHECKED } else { MF_UNCHECKED },
@@ -269,24 +468,14 @@ unsafe fn show_context_menu(anchor_hwnd: HWND, ctx: &SharedCtx) {
         IDM_TOGGLE_WIDGET => {
             {
                 let mut st = ctx.state.borrow_mut();
-                let next_vis = !(st.settings.show_widget_preview && st.settings.display_mode != DisplayMode::TrayOnly);
-                st.settings.show_widget_preview = next_vis;
-                if next_vis && st.settings.display_mode == DisplayMode::TrayOnly {
-                    st.settings.display_mode = DisplayMode::Floating;
-                }
+                st.settings.show_widget = !st.settings.show_widget;
                 st.settings.save();
             }
             sync_widget_window(ctx, false);
-            let _ = InvalidateRect(ctx.settings_hwnd.get(), None, false);
-        }
-        IDM_ALWAYS_ON_TOP => {
-            {
-                let mut st = ctx.state.borrow_mut();
-                st.settings.always_on_top = !st.settings.always_on_top;
-                st.settings.save();
+            let sh = ctx.settings_hwnd.get();
+            if !sh.0.is_null() {
+                let _ = InvalidateRect(sh, None, false);
             }
-            sync_widget_window(ctx, false);
-            let _ = InvalidateRect(ctx.settings_hwnd.get(), None, false);
         }
         IDM_LOCK_POSITION => {
             {
@@ -294,7 +483,10 @@ unsafe fn show_context_menu(anchor_hwnd: HWND, ctx: &SharedCtx) {
                 st.settings.lock_position = !st.settings.lock_position;
                 st.settings.save();
             }
-            let _ = InvalidateRect(ctx.settings_hwnd.get(), None, false);
+            let sh = ctx.settings_hwnd.get();
+            if !sh.0.is_null() {
+                let _ = InvalidateRect(sh, None, false);
+            }
         }
         IDM_RESET_POS => {
             {
@@ -327,11 +519,13 @@ fn key_down(vk: u16) -> bool {
     unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
 
-unsafe fn handle_settings_action(hwnd: HWND, ctx: &SharedCtx, action: ControlAction) {
+unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: ControlAction) {
     let mut reposition_widget = false;
+    let mut should_close = false;
+    let mut should_trim = false;
+
     {
         let mut state = ctx.state.borrow_mut();
-        let s = &mut state.settings;
         match action {
             ControlAction::ToggleSidebar => state.sidebar_open = !state.sidebar_open,
             ControlAction::NavBack => state.go_back(),
@@ -348,186 +542,227 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &SharedCtx, action: ControlAct
                 let _ = SendMessageW(hwnd, WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
             }
             ControlAction::CloseWindow => {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                should_close = true;
             }
-            ControlAction::FocusSearch => state.search_focused = true,
+            ControlAction::FocusField(field) => {
+                state.focused_field = Some(field);
+            }
             ControlAction::ClearSearch => {
                 state.search_query.clear();
-                state.search_focused = true;
+                state.focused_field = Some(TextFieldId::Search);
             }
             ControlAction::SelectPage(p) => {
-                state.search_focused = false;
+                state.focused_field = None;
                 state.navigate(p);
             }
             ControlAction::SelectSearchResult(p, id) => {
                 state.search_query.clear();
-                state.search_focused = false;
+                state.focused_field = None;
                 state.navigate(p);
                 state.highlight_id = Some(id);
             }
 
             // General
-            ControlAction::ToggleStartup => s.launch_at_startup = !s.launch_at_startup,
-            ControlAction::ToggleStartMinimized => s.start_minimized = !s.start_minimized,
-            ControlAction::ToggleCloseToTray => s.close_to_tray = !s.close_to_tray,
+            ControlAction::ToggleStartup => state.settings.launch_at_startup = !state.settings.launch_at_startup,
             ControlAction::SetClockFormat(is_24) => {
-                s.clock_format = if is_24 {
+                state.settings.clock_format = if is_24 {
                     ClockFormat::Hour24
                 } else {
                     ClockFormat::Hour12
                 };
             }
-            ControlAction::ToggleShowSeconds => s.show_seconds = !s.show_seconds,
-            ControlAction::ToggleShowHijri => s.show_hijri_date = !s.show_hijri_date,
+            ControlAction::ToggleShowSeconds => state.settings.show_seconds = !state.settings.show_seconds,
+            ControlAction::ToggleShowHijri => state.settings.show_hijri_date = !state.settings.show_hijri_date,
             ControlAction::CycleLanguage => {
-                s.language_index = (s.language_index + 1) % LANGUAGES.len();
-                let lang = LANGUAGES[s.language_index];
+                let next = (state.settings.language_index + 1) % LANGUAGES.len();
+                state.settings.language_index = next;
+                let lang = LANGUAGES[next];
                 state.show_toast(format!("Language: {}", lang));
-            }
-            ControlAction::ToggleAutoUpdates => s.auto_check_updates = !s.auto_check_updates,
-            ControlAction::CheckUpdates => {
-                state.show_toast("SalahDesk is up to date (v1.0.0)");
             }
             ControlAction::ResetDefaults => {
                 state.settings = Settings::default();
-                apply_dwm(hwnd, &state.settings, true);
+                state.sync_hex_fields();
+                apply_dwm_settings(hwnd, &state.settings);
                 state.show_toast("All settings restored to defaults");
                 reposition_widget = true;
             }
 
             // Prayer Times
-            ControlAction::CycleMethod => s.calculation_method = s.calculation_method.cycle_next(),
+            ControlAction::CycleMethod => {
+                state.settings.calculation_method = state.settings.calculation_method.cycle_next();
+            }
             ControlAction::SetAsrHanafi(hanafi) => {
-                s.asr_method = if hanafi {
+                state.settings.asr_method = if hanafi {
                     AsrMethod::Hanafi
                 } else {
                     AsrMethod::Shafi
                 };
             }
-            ControlAction::CycleHighLat => s.high_latitude_rule = s.high_latitude_rule.cycle_next(),
+            ControlAction::CycleHighLat => {
+                state.settings.high_latitude_rule = state.settings.high_latitude_rule.cycle_next();
+            }
             ControlAction::StepHijriOffset(d) => {
-                s.hijri_offset_days = (s.hijri_offset_days + d).clamp(-3, 3);
+                state.settings.hijri_offset_days = (state.settings.hijri_offset_days + d).clamp(-3, 3);
             }
             ControlAction::StepPrayerOffset(idx, d) => match idx {
-                0 => s.offsets.fajr = (s.offsets.fajr + d).clamp(-60, 60),
-                1 => s.offsets.sunrise = (s.offsets.sunrise + d).clamp(-60, 60),
-                2 => s.offsets.dhuhr = (s.offsets.dhuhr + d).clamp(-60, 60),
-                3 => s.offsets.asr = (s.offsets.asr + d).clamp(-60, 60),
-                4 => s.offsets.maghrib = (s.offsets.maghrib + d).clamp(-60, 60),
-                5 => s.offsets.isha = (s.offsets.isha + d).clamp(-60, 60),
+                0 => state.settings.offsets.fajr = (state.settings.offsets.fajr + d).clamp(-60, 60),
+                1 => state.settings.offsets.sunrise = (state.settings.offsets.sunrise + d).clamp(-60, 60),
+                2 => state.settings.offsets.dhuhr = (state.settings.offsets.dhuhr + d).clamp(-60, 60),
+                3 => state.settings.offsets.asr = (state.settings.offsets.asr + d).clamp(-60, 60),
+                4 => state.settings.offsets.maghrib = (state.settings.offsets.maghrib + d).clamp(-60, 60),
+                5 => state.settings.offsets.isha = (state.settings.offsets.isha + d).clamp(-60, 60),
                 _ => {}
             },
             ControlAction::ClearOffsets => {
-                s.offsets = Default::default();
+                state.settings.offsets = Default::default();
                 state.show_toast("Prayer offsets cleared");
             }
 
-            // Appearance
-            ControlAction::SetAccent(i) => {
-                s.accent_rgb = ACCENT_SWATCHES[i % ACCENT_SWATCHES.len()];
+            // Appearance — Colors, Backdrop & Density
+            ControlAction::SetAccentSwatch(i) => {
+                let rgb = ACCENT_SWATCHES[i % ACCENT_SWATCHES.len()];
+                state.settings.accent_rgb = rgb;
+                state.accent_hex = rgb_to_hex(rgb);
+            }
+            ControlAction::SetBgSwatch(i) => {
+                let rgb = BG_SWATCHES[i % BG_SWATCHES.len()];
+                state.settings.widget_bg_rgb = rgb;
+                state.bg_hex = rgb_to_hex(rgb);
+            }
+            ControlAction::SetBorderSwatch(i) => {
+                let rgb = BORDER_SWATCHES[i % BORDER_SWATCHES.len()];
+                state.settings.widget_border_rgb = rgb;
+                state.border_hex = rgb_to_hex(rgb);
             }
             ControlAction::SetBackdrop(m) => {
-                s.backdrop_material = match m {
+                state.settings.backdrop_material = match m {
                     1 => BackdropMaterial::Acrylic,
                     2 => BackdropMaterial::Solid,
                     _ => BackdropMaterial::Mica,
                 };
-                apply_dwm(hwnd, s, true);
+                apply_dwm_settings(hwnd, &state.settings);
             }
-            ControlAction::SetCorners(c) => {
-                s.corner_style = match c {
-                    1 => CornerStyle::Compact,
-                    2 => CornerStyle::Sharp,
-                    _ => CornerStyle::Rounded,
-                };
+            ControlAction::ToggleWidgetBlur => {
+                state.settings.widget_blur_enabled = !state.settings.widget_blur_enabled;
             }
             ControlAction::SetDensity(compact) => {
-                s.density = if compact {
+                state.settings.density = if compact {
                     DensityMode::Compact
                 } else {
                     DensityMode::Comfortable
                 };
             }
-            ControlAction::ToggleArabicNames => s.show_arabic_names = !s.show_arabic_names,
-            ControlAction::ToggleShowSunrise => s.show_sunrise_on_widget = !s.show_sunrise_on_widget,
+            ControlAction::ToggleWidgetBorder => {
+                state.settings.widget_border_enabled = !state.settings.widget_border_enabled;
+            }
+
+            // Appearance — Typography
+            ControlAction::CycleFontFamily => {
+                let next = (state.settings.font_family_index + 1) % FONT_FAMILIES.len();
+                state.settings.font_family_index = next;
+                state.show_toast(format!("Font: {}", FONT_FAMILIES[next]));
+            }
+            ControlAction::CycleFontWeight => {
+                state.settings.widget_font_weight = state.settings.widget_font_weight.cycle_next();
+            }
+
+            // Appearance — Content toggles
+            ControlAction::ToggleCityHeader => state.settings.show_city_header = !state.settings.show_city_header,
+            ControlAction::ToggleShowCountdown => state.settings.show_countdown = !state.settings.show_countdown,
+            ControlAction::ToggleShowPrayerNames => state.settings.show_prayer_names = !state.settings.show_prayer_names,
+            ControlAction::ToggleArabicNames => state.settings.show_arabic_names = !state.settings.show_arabic_names,
+            ControlAction::TogglePrayerIcons => state.settings.show_prayer_icons = !state.settings.show_prayer_icons,
+            ControlAction::ToggleShowSunrise => state.settings.show_sunrise_on_widget = !state.settings.show_sunrise_on_widget,
 
             // Location
             ControlAction::CycleCity => {
-                let next = (s.city_index + 1) % CITY_PRESETS.len();
-                s.apply_city_preset(next);
-                let city = s.city_name.clone();
+                let next = (state.settings.city_index + 1) % CITY_PRESETS.len();
+                state.settings.apply_city_preset(next);
+                let city = state.settings.city_name.clone();
                 state.show_toast(format!("Location set to {}", city));
             }
-            ControlAction::ToggleAutoDetect => s.auto_detect_location = !s.auto_detect_location,
-            ControlAction::StepLatitude(d) => s.latitude = (s.latitude + d as f64 * 0.5).clamp(-90.0, 90.0),
-            ControlAction::StepLongitude(d) => s.longitude = (s.longitude + d as f64 * 0.5).clamp(-180.0, 180.0),
-            ControlAction::StepElevation(d) => s.elevation_meters = (s.elevation_meters + d * 50).clamp(0, 6000),
-            ControlAction::StepTimezone(d) => s.timezone_offset_hours = (s.timezone_offset_hours + d).clamp(-12, 14),
+            ControlAction::StepLatitude(d) => state.settings.latitude = (state.settings.latitude + d as f64 * 0.5).clamp(-90.0, 90.0),
+            ControlAction::StepLongitude(d) => state.settings.longitude = (state.settings.longitude + d as f64 * 0.5).clamp(-180.0, 180.0),
+            ControlAction::StepElevation(d) => state.settings.elevation_meters = (state.settings.elevation_meters + d * 50).clamp(0, 6000),
+            ControlAction::StepTimezone(d) => state.settings.timezone_offset_hours = (state.settings.timezone_offset_hours + d).clamp(-12, 14),
 
             // Desktop Mode
-            ControlAction::ToggleWidgetPreview => s.show_widget_preview = !s.show_widget_preview,
-            ControlAction::SetDisplayMode(m) => {
-                s.display_mode = match m {
-                    1 => DisplayMode::Pinned,
-                    2 => DisplayMode::Ticker,
-                    3 => DisplayMode::TrayOnly,
-                    _ => DisplayMode::Floating,
+            ControlAction::ToggleWidgetVisible => state.settings.show_widget = !state.settings.show_widget,
+            ControlAction::SetWidgetLayout(m) => {
+                state.settings.widget_layout = match m {
+                    1 => WidgetLayout::Horizontal,
+                    2 => WidgetLayout::Compact,
+                    _ => WidgetLayout::Vertical,
                 };
-                reposition_widget = true;
+                reposition_widget = state.settings.widget_pos.is_none();
             }
             ControlAction::CycleScreenCorner => {
-                s.screen_corner = s.screen_corner.cycle_next();
-                s.widget_pos = None;
+                state.settings.screen_corner = state.settings.screen_corner.cycle_next();
+                state.settings.widget_pos = None;
                 reposition_widget = true;
             }
-            ControlAction::CycleTargetMonitor => s.target_monitor = s.target_monitor.cycle_next(),
-            ControlAction::ToggleAlwaysOnTop => s.always_on_top = !s.always_on_top,
-            ControlAction::ToggleClickThrough => s.click_through = !s.click_through,
-            ControlAction::ToggleSnapToEdges => s.snap_to_edges = !s.snap_to_edges,
-            ControlAction::ToggleLockPosition => s.lock_position = !s.lock_position,
+            ControlAction::ToggleSnapToEdges => state.settings.snap_to_edges = !state.settings.snap_to_edges,
+            ControlAction::ToggleLockPosition => state.settings.lock_position = !state.settings.lock_position,
+            ControlAction::ResetWidgetPosition => {
+                state.settings.widget_pos = None;
+                reposition_widget = true;
+                state.show_toast("Widget position reset");
+            }
 
             // Notifications
-            ControlAction::ToggleNotifications => s.notifications_enabled = !s.notifications_enabled,
-            ControlAction::SetLeadTime(m) => s.lead_time_minutes = m,
-            ControlAction::TogglePlayAdhan => s.play_adhan_audio = !s.play_adhan_audio,
-            ControlAction::ToggleQuietHours => s.quiet_hours_enabled = !s.quiet_hours_enabled,
+            ControlAction::ToggleNotifications => state.settings.notifications_enabled = !state.settings.notifications_enabled,
+            ControlAction::SetLeadTime(m) => state.settings.lead_time_minutes = m,
+            ControlAction::TogglePlayAdhan => state.settings.play_adhan_audio = !state.settings.play_adhan_audio,
+            ControlAction::ToggleQuietHours => state.settings.quiet_hours_enabled = !state.settings.quiet_hours_enabled,
             ControlAction::TogglePrayerAlert(i) => match i {
-                0 => s.alerts.fajr = !s.alerts.fajr,
-                1 => s.alerts.sunrise = !s.alerts.sunrise,
-                2 => s.alerts.dhuhr = !s.alerts.dhuhr,
-                3 => s.alerts.asr = !s.alerts.asr,
-                4 => s.alerts.maghrib = !s.alerts.maghrib,
-                5 => s.alerts.isha = !s.alerts.isha,
+                0 => state.settings.alerts.fajr = !state.settings.alerts.fajr,
+                1 => state.settings.alerts.sunrise = !state.settings.alerts.sunrise,
+                2 => state.settings.alerts.dhuhr = !state.settings.alerts.dhuhr,
+                3 => state.settings.alerts.asr = !state.settings.alerts.asr,
+                4 => state.settings.alerts.maghrib = !state.settings.alerts.maghrib,
+                5 => state.settings.alerts.isha = !state.settings.alerts.isha,
                 _ => {}
             },
 
             // Advanced
-            ControlAction::ToggleHwAccel => s.hardware_acceleration = !s.hardware_acceleration,
+            ControlAction::ToggleHwAccel => state.settings.hardware_acceleration = !state.settings.hardware_acceleration,
             ControlAction::ToggleDwmCorners => {
-                s.dwm_rounded_corners = !s.dwm_rounded_corners;
-                apply_dwm(hwnd, s, true);
+                state.settings.dwm_rounded_corners = !state.settings.dwm_rounded_corners;
+                apply_dwm_settings(hwnd, &state.settings);
+            }
+            ControlAction::ToggleTrimMemory => state.settings.trim_memory_idle = !state.settings.trim_memory_idle,
+            ControlAction::TrimMemoryNow => {
+                should_trim = true;
+                state.show_toast("Working set trimmed");
             }
             ControlAction::TogglePortableConfig => {
-                s.portable_config_mode = !s.portable_config_mode;
-                let portable = s.portable_config_mode;
+                let portable = !state.settings.portable_config_mode;
+                state.settings.portable_config_mode = portable;
                 state.show_toast(if portable {
-                    "Portable config mode enabled"
+                    "Portable config enabled (salahdesk.json)"
                 } else {
-                    "Using AppData configuration"
+                    "Using AppData\\salahdesk\\settings.json"
                 });
             }
-            ControlAction::ToggleKeepAwake => s.keep_awake_for_adhan = !s.keep_awake_for_adhan,
-            ControlAction::ToggleLogging => s.diagnostic_logging = !s.diagnostic_logging,
+            ControlAction::ToggleLogging => state.settings.diagnostic_logging = !state.settings.diagnostic_logging,
             _ => {}
         }
         state.settings.save();
     }
 
+    if should_close {
+        destroy_settings_window(ctx);
+        return;
+    }
+
     sync_widget_window(ctx, reposition_widget);
+    if should_trim {
+        trim_working_set();
+    }
 }
 
 // ============================================================
-// Widget Window Procedure (Primary Desktop Prayer Widget + Tray)
+// Widget Window Procedure (Win+D persistent desktop layer + tray)
 // ============================================================
 unsafe extern "system" fn widget_wnd_proc(
     hwnd: HWND,
@@ -540,7 +775,6 @@ unsafe extern "system" fn widget_wnd_proc(
         if !cs.lpCreateParams.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
         }
-        SetTimer(hwnd, TIMER_TICK_ID, 1000, None);
         return LRESULT(0);
     }
 
@@ -551,22 +785,24 @@ unsafe extern "system" fn widget_wnd_proc(
     let data = &mut *ptr;
 
     match msg {
+        WM_WINDOWPOSCHANGING => {
+            if !data.dragging {
+                let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                wp.hwndInsertAfter = HWND_BOTTOM;
+                wp.flags = SET_WINDOW_POS_FLAGS(wp.flags.0 & !SWP_NOZORDER.0);
+            }
+            LRESULT(0)
+        }
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_RBUTTONUP {
                 show_context_menu(hwnd, &data.ctx);
             } else if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
-                let visible = {
-                    let st = data.ctx.state.borrow();
-                    st.settings.show_widget_preview && st.settings.display_mode != DisplayMode::TrayOnly
-                };
+                let visible = data.ctx.state.borrow().settings.show_widget;
                 if !visible {
                     {
                         let mut st = data.ctx.state.borrow_mut();
-                        st.settings.show_widget_preview = true;
-                        if st.settings.display_mode == DisplayMode::TrayOnly {
-                            st.settings.display_mode = DisplayMode::Floating;
-                        }
+                        st.settings.show_widget = true;
                         st.settings.save();
                     }
                     sync_widget_window(&data.ctx, false);
@@ -592,11 +828,47 @@ unsafe extern "system" fn widget_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_ENTERSIZEMOVE => {
+            data.dragging = true;
+            LRESULT(0)
+        }
         WM_EXITSIZEMOVE => {
+            data.dragging = false;
             let mut wr = RECT::default();
             if GetWindowRect(hwnd, &mut wr).is_ok() {
+                let mut nx = wr.left;
+                let mut ny = wr.top;
+                let ww = wr.right - wr.left;
+                let wh = wr.bottom - wr.top;
+                let snap = data.ctx.state.borrow().settings.snap_to_edges;
+                if snap {
+                    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        let work = mi.rcWork;
+                        let thresh = 20;
+                        if (nx - work.left).abs() <= thresh {
+                            nx = work.left;
+                        } else if ((nx + ww) - work.right).abs() <= thresh {
+                            nx = work.right - ww;
+                        } else {
+                            nx = ((nx as f32 / 16.0).round() * 16.0) as i32;
+                        }
+                        if (ny - work.top).abs() <= thresh {
+                            ny = work.top;
+                        } else if ((ny + wh) - work.bottom).abs() <= thresh {
+                            ny = work.bottom - wh;
+                        } else {
+                            ny = ((ny as f32 / 16.0).round() * 16.0) as i32;
+                        }
+                    }
+                    let _ = SetWindowPos(hwnd, HWND_BOTTOM, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                }
                 let mut st = data.ctx.state.borrow_mut();
-                st.settings.widget_pos = Some([wr.left, wr.top]);
+                st.settings.widget_pos = Some([nx, ny]);
                 st.settings.save();
             }
             LRESULT(0)
@@ -611,18 +883,26 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            {
+            let trim_idle = {
                 let mut st = data.ctx.state.borrow_mut();
                 if let Some((msg, ttl)) = st.toast.take() {
                     if ttl > 1 {
                         st.toast = Some((msg, ttl - 1));
                     }
                 }
-            }
+                st.settings.trim_memory_idle
+            };
             let _ = InvalidateRect(hwnd, None, false);
             let sh = data.ctx.settings_hwnd.get();
             if !sh.0.is_null() {
                 let _ = InvalidateRect(sh, None, false);
+            } else if trim_idle {
+                let c = data.ctx.trim_counter.get().wrapping_add(1);
+                data.ctx.trim_counter.set(c);
+                let interval = data.ctx.timer_interval_ms.get();
+                if interval >= 15_000 || c % 15 == 0 {
+                    trim_working_set();
+                }
             }
             LRESULT(0)
         }
@@ -656,7 +936,7 @@ unsafe extern "system" fn widget_wnd_proc(
 }
 
 // ============================================================
-// Settings Window Procedure (Opened via Right-Click -> Settings...)
+// Settings Window Procedure (Created lazily, destroyed on close)
 // ============================================================
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
@@ -690,7 +970,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 return LRESULT(0);
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            LRESULT(0)
         }
         WM_NCHITTEST => {
             let mut pt = POINT {
@@ -767,37 +1047,53 @@ unsafe extern "system" fn settings_wnd_proc(
             let hit = data.ctx.state.borrow().hit_test(lx, ly).cloned();
             if let Some(h) = hit {
                 match h.action {
-                    ControlAction::DragUiScale
+                    ControlAction::DragHueSpectrum
+                    | ControlAction::DragUiScale
                     | ControlAction::DragWidgetOpacity
+                    | ControlAction::DragBorderThickness
                     | ControlAction::DragWidgetTextScale
+                    | ControlAction::DragLetterSpacing
+                    | ControlAction::DragWidgetPadding
+                    | ControlAction::DragCornerRadius
+                    | ControlAction::DragItemSpacing
                     | ControlAction::DragEdgeMargin
                     | ControlAction::DragToastDuration
-                    | ControlAction::DragAdhanVolume
-                    | ControlAction::DragRefreshInterval => {
-                        let track = ui::RectF::new(
+                    | ControlAction::DragAdhanVolume => {
+                        let track = RectF::new(
                             h.rect.x + 6.0,
                             h.rect.y,
                             (h.rect.w - 12.0).max(1.0),
                             h.rect.h,
                         );
-                        let is_margin = matches!(h.action, ControlAction::DragEdgeMargin);
+                        let is_layout_change = matches!(
+                            h.action,
+                            ControlAction::DragEdgeMargin
+                                | ControlAction::DragWidgetPadding
+                                | ControlAction::DragItemSpacing
+                                | ControlAction::DragWidgetTextScale
+                        );
                         {
                             let mut st = data.ctx.state.borrow_mut();
+                            st.focused_field = None;
                             st.apply_slider(&h.action, track, lx);
                             st.dragging_slider = Some((h.action, track));
                         }
                         SetCapture(hwnd);
-                        sync_widget_window(&data.ctx, is_margin);
+                        sync_widget_window(&data.ctx, is_layout_change);
                     }
                     other => {
-                        if !matches!(other, ControlAction::FocusSearch | ControlAction::ClearSearch) {
-                            data.ctx.state.borrow_mut().search_focused = false;
+                        if !matches!(other, ControlAction::FocusField(_) | ControlAction::ClearSearch) {
+                            data.ctx.state.borrow_mut().focused_field = None;
                         }
-                        handle_settings_action(hwnd, &data.ctx, other);
+                        let ctx = Rc::clone(&data.ctx);
+                        handle_settings_action(hwnd, &ctx, other);
+                        if ctx.settings_hwnd.get().0.is_null() {
+                            return LRESULT(0);
+                        }
                     }
                 }
             } else {
-                data.ctx.state.borrow_mut().search_focused = false;
+                data.ctx.state.borrow_mut().focused_field = None;
             }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -823,22 +1119,49 @@ unsafe extern "system" fn settings_wnd_proc(
             let ctrl = key_down(VK_CONTROL.0);
             let alt = key_down(VK_MENU.0);
 
+            let mut should_close = false;
+            let mut sync_widget = false;
             let mut handled = true;
             {
                 let mut st = data.ctx.state.borrow_mut();
                 if ctrl && vk == b'K' as u16 {
                     st.sidebar_open = true;
-                    st.search_focused = true;
+                    st.focused_field = Some(TextFieldId::Search);
                 } else if alt && vk == VK_LEFT.0 {
                     st.go_back();
                 } else if alt && vk == VK_RIGHT.0 {
                     st.go_forward();
                 } else if vk == VK_ESCAPE.0 {
-                    st.search_query.clear();
-                    st.search_focused = false;
-                } else if vk == VK_BACK.0 && st.search_focused {
-                    st.search_query.pop();
-                } else if !st.search_focused && (vk == VK_DOWN.0 || vk == VK_UP.0) {
+                    if let Some(f) = st.focused_field.take() {
+                        if matches!(f, TextFieldId::Search) {
+                            st.search_query.clear();
+                        } else {
+                            st.sync_hex_fields();
+                        }
+                    } else {
+                        should_close = true;
+                    }
+                } else if vk == VK_RETURN.0 {
+                    if let Some(f) = st.focused_field.clone() {
+                        if !matches!(f, TextFieldId::Search) {
+                            if st.try_apply_hex_field(&f) {
+                                st.sync_hex_fields();
+                                st.focused_field = None;
+                                sync_widget = true;
+                            } else {
+                                st.show_toast("Enter a 6-digit HEX color like #0078D4");
+                            }
+                        }
+                    } else {
+                        handled = false;
+                    }
+                } else if vk == VK_BACK.0 {
+                    if let Some(buf) = st.active_field_mut() {
+                        buf.pop();
+                    } else {
+                        handled = false;
+                    }
+                } else if st.focused_field.is_none() && (vk == VK_DOWN.0 || vk == VK_UP.0) {
                     let idx = PageId::ALL
                         .iter()
                         .position(|&p| p == st.active_page())
@@ -853,6 +1176,14 @@ unsafe extern "system" fn settings_wnd_proc(
                     handled = false;
                 }
             }
+            if should_close {
+                let ctx = Rc::clone(&data.ctx);
+                destroy_settings_window(&ctx);
+                return LRESULT(0);
+            }
+            if sync_widget {
+                sync_widget_window(&data.ctx, false);
+            }
             if handled {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -860,16 +1191,50 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_CHAR => {
             let mut redraw = false;
-            {
-                let mut st = data.ctx.state.borrow_mut();
-                if st.search_focused {
-                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                        if !ch.is_control() && st.search_query.len() < 48 {
-                            st.search_query.push(ch);
-                            redraw = true;
+            let mut sync_widget = false;
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if !ch.is_control() {
+                    let mut st = data.ctx.state.borrow_mut();
+                    if let Some(field) = st.focused_field.clone() {
+                        match field {
+                            TextFieldId::Search => {
+                                if st.search_query.len() < 48 {
+                                    st.search_query.push(ch);
+                                    redraw = true;
+                                }
+                            }
+                            TextFieldId::AccentHex | TextFieldId::BgHex | TextFieldId::BorderHex => {
+                                if ch.is_ascii_hexdigit() || ch == '#' {
+                                    if let Some(buf) = st.active_field_mut() {
+                                        if buf.len() < 7 {
+                                            buf.push(ch.to_ascii_uppercase());
+                                            redraw = true;
+                                        }
+                                    }
+                                    let candidate = match field {
+                                        TextFieldId::AccentHex => st.accent_hex.as_str(),
+                                        TextFieldId::BgHex => st.bg_hex.as_str(),
+                                        TextFieldId::BorderHex => st.border_hex.as_str(),
+                                        TextFieldId::Search => "",
+                                    };
+                                    if let Some(rgb) = parse_hex_rgb(candidate) {
+                                        match field {
+                                            TextFieldId::AccentHex => st.settings.accent_rgb = rgb,
+                                            TextFieldId::BgHex => st.settings.widget_bg_rgb = rgb,
+                                            TextFieldId::BorderHex => st.settings.widget_border_rgb = rgb,
+                                            TextFieldId::Search => {}
+                                        }
+                                        st.settings.save();
+                                        sync_widget = true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+            }
+            if sync_widget {
+                sync_widget_window(&data.ctx, false);
             }
             if redraw {
                 let _ = InvalidateRect(hwnd, None, false);
@@ -890,9 +1255,9 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            // Closing Settings hides it instead of quitting the prayer widget!
-            data.ctx.state.borrow().settings.save();
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            // Hardcoded default: closing Settings destroys the window & frees all UI memory.
+            let ctx = Rc::clone(&data.ctx);
+            destroy_settings_window(&ctx);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -910,54 +1275,56 @@ fn main() -> Result<()> {
 
         let open_settings_arg = std::env::args().any(|a| a == "--settings");
         let settings = Settings::load();
+        let instance = GetModuleHandleW(None)?;
+        let icon_big = load_app_icon(instance, 48);
+        let icon_small = load_app_icon(instance, 16);
+        let arrow = LoadCursorW(None, IDC_ARROW)?;
+
         let ctx = Rc::new(SharedCtx {
             state: RefCell::new(AppState::new(settings.clone())),
+            instance,
+            icon_big,
+            icon_small,
             widget_hwnd: Cell::new(HWND::default()),
             settings_hwnd: Cell::new(HWND::default()),
             widget_dpi: Cell::new(96.0),
             settings_dpi: Cell::new(96.0),
+            timer_interval_ms: Cell::new(0),
+            trim_counter: Cell::new(0),
         });
 
-        let instance = GetModuleHandleW(None)?;
-        let arrow = LoadCursorW(None, IDC_ARROW)?;
-
         // Register Widget class
-        let widget_class = w!("SalahDeskWidgetWindow");
+        let widget_class = w!("salahdesk_widget_class");
         let wc_widget = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(widget_wnd_proc),
             hInstance: instance.into(),
+            hIcon: icon_big,
             hCursor: arrow,
             lpszClassName: widget_class,
             ..Default::default()
         };
         RegisterClassW(&wc_widget);
 
-        // Register Settings class
-        let settings_class = w!("SalahDeskSettingsWindow");
+        // Register Settings class (created lazily when opened)
+        let settings_class = w!("salahdesk_settings_class");
         let wc_settings = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(settings_wnd_proc),
             hInstance: instance.into(),
+            hIcon: icon_big,
             hCursor: arrow,
             lpszClassName: settings_class,
             ..Default::default()
         };
         RegisterClassW(&wc_settings);
 
-        // 1. Create standalone floating Prayer Widget (visible on launch!)
+        // 1. Create desktop prayer widget (no WS_EX_TOPMOST; owned by Progman for Win+D persistence)
         let (wx, wy, ww, wh) = compute_widget_rect(&settings, 96.0);
-        let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW;
-        if settings.always_on_top {
-            ex_style |= WS_EX_TOPMOST;
-        }
-        if settings.click_through {
-            ex_style |= WS_EX_TRANSPARENT;
-        }
         let widget_hwnd = CreateWindowExW(
-            ex_style,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW,
             widget_class,
-            w!("SalahDesk"),
+            w!("salahdesk"),
             WS_POPUP | WS_VISIBLE,
             wx,
             wy,
@@ -969,22 +1336,18 @@ fn main() -> Result<()> {
             None,
         )?;
         ctx.widget_hwnd.set(widget_hwnd);
+        attach_to_desktop_layer(widget_hwnd);
+
+        let _ = SendMessageW(widget_hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(icon_big.0 as isize));
+        let _ = SendMessageW(widget_hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(icon_small.0 as isize));
 
         let w_dpi = GetDpiForWindow(widget_hwnd).max(96) as f32;
         ctx.widget_dpi.set(w_dpi);
         let (rx, ry, rw, rh) = compute_widget_rect(&settings, w_dpi);
-        let _ = SetWindowPos(
-            widget_hwnd,
-            if settings.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST },
-            rx,
-            ry,
-            rw,
-            rh,
-            SWP_NOACTIVATE,
-        );
-        let alpha = ((settings.widget_opacity.clamp(45, 100) as f32 / 100.0) * 255.0).round() as u8;
+        let _ = SetWindowPos(widget_hwnd, HWND_BOTTOM, rx, ry, rw, rh, SWP_NOACTIVATE);
+        let alpha = ((settings.widget_opacity.clamp(20, 100) as f32 / 100.0) * 255.0).round() as u8;
         let _ = SetLayeredWindowAttributes(widget_hwnd, COLORREF(0), alpha, LWA_ALPHA);
-        apply_dwm(widget_hwnd, &settings, false);
+        apply_dwm_widget(widget_hwnd, &settings);
 
         let mut wrc = RECT::default();
         let _ = GetClientRect(widget_hwnd, &mut wrc);
@@ -993,77 +1356,50 @@ fn main() -> Result<()> {
             (wrc.right - wrc.left).max(1) as u32,
             (wrc.bottom - wrc.top).max(1) as u32,
             w_dpi,
+            &settings,
         )?;
         let widget_data = Box::new(WidgetWinData {
             ctx: Rc::clone(&ctx),
             renderer: widget_renderer,
+            dragging: false,
         });
         SetWindowLongPtrW(widget_hwnd, GWLP_USERDATA, Box::into_raw(widget_data) as isize);
 
-        // 2. Create Settings window (starts HIDDEN unless --settings passed!)
-        let settings_hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            settings_class,
-            w!("SalahDesk Settings"),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1645,
-            940,
-            None,
-            None,
-            instance,
-            None,
-        )?;
-        ctx.settings_hwnd.set(settings_hwnd);
-        apply_dwm(settings_hwnd, &settings, true);
-
-        let s_dpi = GetDpiForWindow(settings_hwnd).max(96) as f32;
-        ctx.settings_dpi.set(s_dpi);
-        let mut src = RECT::default();
-        let _ = GetClientRect(settings_hwnd, &mut src);
-        let settings_renderer = Renderer::new(
-            settings_hwnd,
-            (src.right - src.left).max(1) as u32,
-            (src.bottom - src.top).max(1) as u32,
-            s_dpi,
-        )?;
-        let settings_data = Box::new(SettingsWinData {
-            ctx: Rc::clone(&ctx),
-            renderer: settings_renderer,
-        });
-        SetWindowLongPtrW(settings_hwnd, GWLP_USERDATA, Box::into_raw(settings_data) as isize);
-
-        if open_settings_arg {
-            let _ = ShowWindow(settings_hwnd, SW_SHOW);
-        }
-
-        // Respect saved visibility (show widget by default unless TrayOnly)
-        let show_widget = settings.show_widget_preview && settings.display_mode != DisplayMode::TrayOnly;
-        let _ = ShowWindow(widget_hwnd, if show_widget { SW_SHOW } else { SW_HIDE });
+        // 2. Show widget according to saved visibility
+        let _ = ShowWindow(widget_hwnd, if settings.show_widget { SW_SHOW } else { SW_HIDE });
         let _ = InvalidateRect(widget_hwnd, None, false);
 
-        // 3. Add System Tray icon so right-clicking it always opens Settings / controls
+        // 3. Only create Settings window if explicitly launched with --settings
+        if open_settings_arg {
+            open_settings_window(&ctx);
+        }
+
+        // 4. Register system tray icon (strictly "salahdesk")
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = widget_hwnd;
         nid.uID = ID_TRAY_ICON;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
-        let tip = wide_null("SalahDesk — Right-click for Settings");
+        nid.hIcon = icon_small;
+        let tip = wide_null("salahdesk");
         let len = tip.len().min(nid.szTip.len());
         nid.szTip[..len].copy_from_slice(&tip[..len]);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
-        // 4. Message loop
+        // 5. Configure idle timer and trim startup working set immediately
+        update_widget_timer(&ctx);
+        if !open_settings_arg && settings.trim_memory_idle {
+            trim_working_set();
+        }
+
+        // 6. Message loop
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        // Clean up tray icon on exit
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
     Ok(())

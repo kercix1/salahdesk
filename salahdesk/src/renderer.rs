@@ -3,11 +3,12 @@ use crate::prayer::{
     format_minutes, PRAYER_ARABIC, PRAYER_NAMES,
 };
 use crate::settings::{
-    AsrMethod, BackdropMaterial, ClockFormat, CornerStyle, DensityMode, DisplayMode, PageId,
-    Settings, ACCENT_SWATCHES, CITY_PRESETS, LANGUAGES,
+    hsv_to_rgb, parse_hex_rgb, rgb_to_hex, rgb_to_hsv, AsrMethod, BackdropMaterial, ClockFormat,
+    DensityMode, FontWeightOpt, PageId, Settings, WidgetLayout, ACCENT_SWATCHES, BG_SWATCHES,
+    BORDER_SWATCHES, CITY_PRESETS, FONT_FAMILIES, LANGUAGES,
 };
-use crate::ui::{ControlAction, HitRegion, RectF, SEARCH_INDEX};
-use windows::core::{w, Result};
+use crate::ui::{ControlAction, HitRegion, RectF, TextFieldId, SEARCH_INDEX};
+use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
@@ -19,11 +20,13 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout1,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_LIGHT,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -58,13 +61,43 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+#[inline]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[inline]
+fn font_weight_dw(w: FontWeightOpt) -> DWRITE_FONT_WEIGHT {
+    match w {
+        FontWeightOpt::Light => DWRITE_FONT_WEIGHT_LIGHT,
+        FontWeightOpt::Normal => DWRITE_FONT_WEIGHT_NORMAL,
+        FontWeightOpt::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
+        FontWeightOpt::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        FontWeightOpt::Bold => DWRITE_FONT_WEIGHT_BOLD,
+    }
+}
+
+#[inline]
+fn font_weight_key(w: FontWeightOpt) -> u8 {
+    match w {
+        FontWeightOpt::Light => 0,
+        FontWeightOpt::Normal => 1,
+        FontWeightOpt::Medium => 2,
+        FontWeightOpt::SemiBold => 3,
+        FontWeightOpt::Bold => 4,
+    }
+}
+
 pub struct AppState {
     pub settings: Settings,
     pub history: Vec<PageId>,
     pub history_index: usize,
     pub sidebar_open: bool,
     pub search_query: String,
-    pub search_focused: bool,
+    pub accent_hex: String,
+    pub bg_hex: String,
+    pub border_hex: String,
+    pub focused_field: Option<TextFieldId>,
     pub highlight_id: Option<&'static str>,
     pub scroll_y: f32,
     pub max_scroll_y: f32,
@@ -77,22 +110,63 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(settings: Settings) -> Self {
+        let accent_hex = rgb_to_hex(settings.accent_rgb);
+        let bg_hex = rgb_to_hex(settings.widget_bg_rgb);
+        let border_hex = rgb_to_hex(settings.widget_border_rgb);
         Self {
             settings,
             history: vec![PageId::General],
             history_index: 0,
             sidebar_open: true,
             search_query: String::new(),
-            search_focused: false,
+            accent_hex,
+            bg_hex,
+            border_hex,
+            focused_field: None,
             highlight_id: None,
             scroll_y: 0.0,
             max_scroll_y: 0.0,
             hover_pos: (-100.0, -100.0),
             dragging_slider: None,
             toast: None,
-            hits: Vec::with_capacity(96),
+            hits: Vec::with_capacity(128),
             maximized: false,
         }
+    }
+
+    pub fn sync_hex_fields(&mut self) {
+        self.accent_hex = rgb_to_hex(self.settings.accent_rgb);
+        self.bg_hex = rgb_to_hex(self.settings.widget_bg_rgb);
+        self.border_hex = rgb_to_hex(self.settings.widget_border_rgb);
+    }
+
+    pub fn active_field_mut(&mut self) -> Option<&mut String> {
+        match self.focused_field.as_ref()? {
+            TextFieldId::Search => Some(&mut self.search_query),
+            TextFieldId::AccentHex => Some(&mut self.accent_hex),
+            TextFieldId::BgHex => Some(&mut self.bg_hex),
+            TextFieldId::BorderHex => Some(&mut self.border_hex),
+        }
+    }
+
+    pub fn try_apply_hex_field(&mut self, field: &TextFieldId) -> bool {
+        let raw = match field {
+            TextFieldId::AccentHex => self.accent_hex.as_str(),
+            TextFieldId::BgHex => self.bg_hex.as_str(),
+            TextFieldId::BorderHex => self.border_hex.as_str(),
+            TextFieldId::Search => return false,
+        };
+        if let Some(rgb) = parse_hex_rgb(raw) {
+            match field {
+                TextFieldId::AccentHex => self.settings.accent_rgb = rgb,
+                TextFieldId::BgHex => self.settings.widget_bg_rgb = rgb,
+                TextFieldId::BorderHex => self.settings.widget_border_rgb = rgb,
+                TextFieldId::Search => {}
+            }
+            self.settings.save();
+            return true;
+        }
+        false
     }
 
     pub fn active_page(&self) -> PageId {
@@ -134,14 +208,34 @@ impl AppState {
     pub fn apply_slider(&mut self, action: &ControlAction, rect: RectF, px: f32) {
         let t = ((px - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
         match action {
+            ControlAction::DragHueSpectrum => {
+                let rgb = hsv_to_rgb(t * 360.0, 0.88, 0.95);
+                self.settings.accent_rgb = rgb;
+                self.accent_hex = rgb_to_hex(rgb);
+            }
             ControlAction::DragUiScale => {
                 self.settings.ui_scale = (90.0 + t * 30.0).round() as i32;
             }
             ControlAction::DragWidgetOpacity => {
-                self.settings.widget_opacity = (45.0 + t * 55.0).round() as i32;
+                self.settings.widget_opacity = (20.0 + t * 80.0).round() as i32;
+            }
+            ControlAction::DragBorderThickness => {
+                self.settings.widget_border_thickness = (t * 4.0).round() as i32;
             }
             ControlAction::DragWidgetTextScale => {
-                self.settings.widget_text_scale = (85.0 + t * 35.0).round() as i32;
+                self.settings.widget_text_scale = (75.0 + t * 65.0).round() as i32;
+            }
+            ControlAction::DragLetterSpacing => {
+                self.settings.widget_letter_spacing = (-5.0 + t * 35.0).round() as i32;
+            }
+            ControlAction::DragWidgetPadding => {
+                self.settings.widget_padding = (6.0 + t * 22.0).round() as i32;
+            }
+            ControlAction::DragCornerRadius => {
+                self.settings.widget_corner_radius = (t * 24.0).round() as i32;
+            }
+            ControlAction::DragItemSpacing => {
+                self.settings.widget_item_spacing = (t * 14.0).round() as i32;
             }
             ControlAction::DragEdgeMargin => {
                 self.settings.edge_margin_px = (8.0 + t * 56.0).round() as i32;
@@ -152,10 +246,6 @@ impl AppState {
             ControlAction::DragAdhanVolume => {
                 self.settings.adhan_volume = (10.0 + t * 90.0).round() as i32;
             }
-            ControlAction::DragRefreshInterval => {
-                let raw = (10.0 + t * 110.0) / 10.0;
-                self.settings.refresh_interval_seconds = (raw.round() as i32 * 10).clamp(10, 120);
-            }
             _ => {}
         }
         self.settings.save();
@@ -164,10 +254,11 @@ impl AppState {
 
 pub struct Renderer {
     _d2d_factory: ID2D1Factory,
-    _dwrite_factory: IDWriteFactory,
+    dwrite_factory: IDWriteFactory,
     pub rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
 
+    // Settings UI formats (fixed clean Segoe UI)
     fmt_title: IDWriteTextFormat,
     fmt_page_heading: IDWriteTextFormat,
     fmt_section: IDWriteTextFormat,
@@ -181,10 +272,55 @@ pub struct Renderer {
     fmt_widget_hero: IDWriteTextFormat,
     fmt_caption_btn: IDWriteTextFormat,
     fmt_nav_icon_glyph: IDWriteTextFormat,
+
+    // Dynamic widget formats (rebuilt when font family / weight / scale change)
+    widget_fmt_key: (usize, u8, i32),
+    fmt_w_city: IDWriteTextFormat,
+    fmt_w_hero: IDWriteTextFormat,
+    fmt_w_body: IDWriteTextFormat,
+    fmt_w_body_right: IDWriteTextFormat,
+    fmt_w_body_center: IDWriteTextFormat,
+    fmt_w_small: IDWriteTextFormat,
+    fmt_w_small_right: IDWriteTextFormat,
+    fmt_w_small_center: IDWriteTextFormat,
+}
+
+unsafe fn make_text_fmt(
+    factory: &IDWriteFactory,
+    family: &str,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    align: DWRITE_TEXT_ALIGNMENT,
+    wrap: bool,
+) -> Result<IDWriteTextFormat> {
+    let fam_w = to_wide_null(family);
+    let fmt = factory.CreateTextFormat(
+        PCWSTR(fam_w.as_ptr()),
+        None,
+        weight,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        size.max(6.0),
+        w!("en-US"),
+    )?;
+    fmt.SetTextAlignment(align)?;
+    fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    fmt.SetWordWrapping(if wrap {
+        DWRITE_WORD_WRAPPING_WRAP
+    } else {
+        DWRITE_WORD_WRAPPING_NO_WRAP
+    })?;
+    Ok(fmt)
 }
 
 impl Renderer {
-    pub unsafe fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> Result<Self> {
+    pub unsafe fn new(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi: f32,
+        settings: &Settings,
+    ) -> Result<Self> {
         let d2d_factory: ID2D1Factory =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
@@ -205,49 +341,51 @@ impl Renderer {
 
         let brush = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)?;
 
-        let make_fmt = |size: f32,
-                        weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
-                        align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
-                        wrap: bool|
-         -> Result<IDWriteTextFormat> {
-            let fmt = dwrite_factory.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                w!("en-US"),
-            )?;
-            fmt.SetTextAlignment(align)?;
-            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            fmt.SetWordWrapping(if wrap {
-                DWRITE_WORD_WRAPPING_WRAP
-            } else {
-                DWRITE_WORD_WRAPPING_NO_WRAP
-            })?;
-            Ok(fmt)
-        };
-
-        let fmt_desc = make_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+        let ui_fam = "Segoe UI Variable Text";
+        let fmt_desc = make_text_fmt(
+            &dwrite_factory,
+            ui_fam,
+            11.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        )?;
         fmt_desc.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
 
-        let fmt_title = make_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
-        let fmt_page_heading = make_fmt(20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
-        let fmt_section = make_fmt(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
-        let fmt_body = make_fmt(13.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
-        let fmt_body_right = make_fmt(12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
-        let fmt_body_center = make_fmt(12.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
-        let fmt_small = make_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
-        let fmt_small_center = make_fmt(11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
-        let fmt_small_right = make_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
-        let fmt_widget_hero = make_fmt(18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
-        let fmt_caption_btn = make_fmt(11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
-        let fmt_nav_icon_glyph = make_fmt(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+        let fmt_title = make_text_fmt(&dwrite_factory, ui_fam, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let fmt_page_heading = make_text_fmt(&dwrite_factory, ui_fam, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let fmt_section = make_text_fmt(&dwrite_factory, ui_fam, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let fmt_body = make_text_fmt(&dwrite_factory, ui_fam, 13.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let fmt_body_right = make_text_fmt(&dwrite_factory, ui_fam, 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
+        let fmt_body_center = make_text_fmt(&dwrite_factory, ui_fam, 12.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+        let fmt_small = make_text_fmt(&dwrite_factory, ui_fam, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let fmt_small_center = make_text_fmt(&dwrite_factory, ui_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+        let fmt_small_right = make_text_fmt(&dwrite_factory, ui_fam, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
+        let fmt_widget_hero = make_text_fmt(&dwrite_factory, ui_fam, 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let fmt_caption_btn = make_text_fmt(&dwrite_factory, ui_fam, 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+        let fmt_nav_icon_glyph = make_text_fmt(&dwrite_factory, ui_fam, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+
+        let w_fam = FONT_FAMILIES[settings.font_family_index % FONT_FAMILIES.len()];
+        let w_weight = font_weight_dw(settings.widget_font_weight);
+        let w_scale = (settings.widget_text_scale as f32 / 100.0).clamp(0.75, 1.40);
+        let widget_fmt_key = (
+            settings.font_family_index % FONT_FAMILIES.len(),
+            font_weight_key(settings.widget_font_weight),
+            settings.widget_text_scale,
+        );
+
+        let fmt_w_city = make_text_fmt(&dwrite_factory, w_fam, 11.5 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let fmt_w_hero = make_text_fmt(&dwrite_factory, w_fam, 18.0 * w_scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let fmt_w_body = make_text_fmt(&dwrite_factory, w_fam, 12.5 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let fmt_w_body_right = make_text_fmt(&dwrite_factory, w_fam, 12.0 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
+        let fmt_w_body_center = make_text_fmt(&dwrite_factory, w_fam, 11.5 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+        let fmt_w_small = make_text_fmt(&dwrite_factory, w_fam, 11.0 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        let fmt_w_small_right = make_text_fmt(&dwrite_factory, w_fam, 11.0 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
+        let fmt_w_small_center = make_text_fmt(&dwrite_factory, w_fam, 10.5 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
 
         Ok(Self {
             _d2d_factory: d2d_factory,
-            _dwrite_factory: dwrite_factory,
+            dwrite_factory,
             rt,
             brush,
             fmt_title,
@@ -263,7 +401,51 @@ impl Renderer {
             fmt_widget_hero,
             fmt_caption_btn,
             fmt_nav_icon_glyph,
+            widget_fmt_key,
+            fmt_w_city,
+            fmt_w_hero,
+            fmt_w_body,
+            fmt_w_body_right,
+            fmt_w_body_center,
+            fmt_w_small,
+            fmt_w_small_right,
+            fmt_w_small_center,
         })
+    }
+
+    pub unsafe fn sync_widget_formats(&mut self, settings: &Settings) {
+        let key = (
+            settings.font_family_index % FONT_FAMILIES.len(),
+            font_weight_key(settings.widget_font_weight),
+            settings.widget_text_scale,
+        );
+        if self.widget_fmt_key == key {
+            return;
+        }
+        let w_fam = FONT_FAMILIES[key.0];
+        let w_weight = font_weight_dw(settings.widget_font_weight);
+        let w_scale = (settings.widget_text_scale as f32 / 100.0).clamp(0.75, 1.40);
+
+        if let (Ok(city), Ok(hero), Ok(body), Ok(body_r), Ok(body_c), Ok(sm), Ok(sm_r), Ok(sm_c)) = (
+            make_text_fmt(&self.dwrite_factory, w_fam, 11.5 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_LEADING, false),
+            make_text_fmt(&self.dwrite_factory, w_fam, 18.0 * w_scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false),
+            make_text_fmt(&self.dwrite_factory, w_fam, 12.5 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_LEADING, false),
+            make_text_fmt(&self.dwrite_factory, w_fam, 12.0 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_TRAILING, false),
+            make_text_fmt(&self.dwrite_factory, w_fam, 11.5 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_CENTER, false),
+            make_text_fmt(&self.dwrite_factory, w_fam, 11.0 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_LEADING, false),
+            make_text_fmt(&self.dwrite_factory, w_fam, 11.0 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_TRAILING, false),
+            make_text_fmt(&self.dwrite_factory, w_fam, 10.5 * w_scale, w_weight, DWRITE_TEXT_ALIGNMENT_CENTER, false),
+        ) {
+            self.fmt_w_city = city;
+            self.fmt_w_hero = hero;
+            self.fmt_w_body = body;
+            self.fmt_w_body_right = body_r;
+            self.fmt_w_body_center = body_c;
+            self.fmt_w_small = sm;
+            self.fmt_w_small_right = sm_r;
+            self.fmt_w_small_center = sm_c;
+            self.widget_fmt_key = key;
+        }
     }
 
     pub unsafe fn resize(&self, width_px: u32, height_px: u32, dpi: f32) {
@@ -292,6 +474,9 @@ impl Renderer {
     }
 
     unsafe fn stroke_round(&self, r: RectF, radius: f32, width: f32, color: D2D1_COLOR_F) {
+        if width <= 0.0 {
+            return;
+        }
         self.brush.SetColor(&color);
         self.rt.DrawRoundedRectangle(
             &D2D1_ROUNDED_RECT {
@@ -327,6 +512,117 @@ impl Renderer {
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
+    }
+
+    unsafe fn draw_text_tracked(
+        &self,
+        text: &str,
+        r: RectF,
+        fmt: &IDWriteTextFormat,
+        color: D2D1_COLOR_F,
+        letter_spacing_px: f32,
+    ) {
+        if letter_spacing_px.abs() < 0.05 || text.is_empty() {
+            self.draw_text(text, r, fmt, color);
+            return;
+        }
+        let wide = to_wide(text);
+        self.brush.SetColor(&color);
+        if let Ok(layout) = self
+            .dwrite_factory
+            .CreateTextLayout(&wide, fmt, r.w.max(1.0), r.h.max(1.0))
+        {
+            if let Ok(l1) = layout.cast::<IDWriteTextLayout1>() {
+                let _ = l1.SetCharacterSpacing(
+                    0.0,
+                    letter_spacing_px,
+                    0.0,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: wide.len() as u32,
+                    },
+                );
+            }
+            self.rt.DrawTextLayout(
+                D2D_POINT_2F { x: r.x, y: r.y },
+                &layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        } else {
+            self.rt.DrawText(
+                &wide,
+                fmt,
+                &to_d2d_rect(r),
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    unsafe fn draw_prayer_icon(
+        &self,
+        prayer_idx: usize,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        bg_color: D2D1_COLOR_F,
+        color: D2D1_COLOR_F,
+    ) {
+        let r = size * 0.34;
+        self.brush.SetColor(&color);
+        match prayer_idx {
+            // Fajr: dawn crescent + horizon line
+            0 => {
+                self.draw_line(cx - r * 1.4, cy + r * 0.8, cx + r * 1.4, cy + r * 0.8, 1.1, color);
+                self.brush.SetColor(&color);
+                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy - r * 0.15 }, radiusX: r * 0.85, radiusY: r * 0.85 }, &self.brush);
+                self.brush.SetColor(&bg_color);
+                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + r * 0.42, y: cy - r * 0.42 }, radiusX: r * 0.72, radiusY: r * 0.72 }, &self.brush);
+            }
+            // Sunrise: half-sun rising above horizon
+            1 => {
+                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy + r * 0.15 }, radiusX: r * 0.85, radiusY: r * 0.85 }, &self.brush);
+                self.brush.SetColor(&bg_color);
+                self.rt.FillRectangle(&to_d2d_rect(RectF::new(cx - r * 1.4, cy + r * 0.25, r * 2.8, r * 1.4)), &self.brush);
+                self.draw_line(cx - r * 1.4, cy + r * 0.25, cx + r * 1.4, cy + r * 0.25, 1.2, color);
+                self.draw_line(cx, cy - r * 1.25, cx, cy - r * 0.85, 1.1, color);
+            }
+            // Dhuhr: full radiant sun
+            2 => {
+                self.rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r * 0.62, radiusY: r * 0.62 }, &self.brush, 1.25, None);
+                for k in 0..8 {
+                    let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+                    self.draw_line(
+                        cx + ang.cos() * r * 0.98,
+                        cy + ang.sin() * r * 0.98,
+                        cx + ang.cos() * r * 1.38,
+                        cy + ang.sin() * r * 1.38,
+                        1.1,
+                        color,
+                    );
+                }
+            }
+            // Asr: afternoon sun slightly low
+            3 => {
+                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy - r * 0.1 }, radiusX: r * 0.72, radiusY: r * 0.72 }, &self.brush);
+                self.draw_line(cx - r * 1.35, cy + r * 0.95, cx + r * 1.35, cy + r * 0.95, 1.1, color);
+            }
+            // Maghrib: sunset low on horizon
+            4 => {
+                self.rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy + r * 0.15 }, radiusX: r * 0.82, radiusY: r * 0.82 }, &self.brush, 1.2, None);
+                self.brush.SetColor(&bg_color);
+                self.rt.FillRectangle(&to_d2d_rect(RectF::new(cx - r * 1.4, cy + r * 0.35, r * 2.8, r * 1.2)), &self.brush);
+                self.draw_line(cx - r * 1.4, cy + r * 0.35, cx + r * 1.4, cy + r * 0.35, 1.2, color);
+            }
+            // Isha: crescent moon
+            _ => {
+                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r * 0.92, radiusY: r * 0.92 }, &self.brush);
+                self.brush.SetColor(&bg_color);
+                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + r * 0.45, y: cy - r * 0.25 }, radiusX: r * 0.78, radiusY: r * 0.78 }, &self.brush);
+            }
+        }
     }
 
     unsafe fn draw_toggle(&self, state: &mut AppState, rect: RectF, checked: bool, action: ControlAction) {
@@ -384,7 +680,7 @@ impl Renderer {
         value: i32,
         min: i32,
         max: i32,
-        suffix: &str,
+        val_label: &str,
         action: ControlAction,
     ) {
         let [ar, ag, ab] = state.settings.accent_rgb;
@@ -416,10 +712,9 @@ impl Renderer {
             &self.brush,
         );
 
-        let val_str = format!("{}{}", value, suffix);
         self.draw_text(
-            &val_str,
-            RectF::new(x + w + 8.0, cy - 10.0, 44.0, 20.0),
+            val_label,
+            RectF::new(x + w + 8.0, cy - 10.0, 48.0, 20.0),
             &self.fmt_small_right,
             rgba(238, 238, 242, 1.0),
         );
@@ -428,6 +723,96 @@ impl Renderer {
             rect: hit_rect,
             action,
             cursor_ibeam: false,
+        });
+    }
+
+    unsafe fn draw_hue_spectrum(&self, state: &mut AppState, rect: RectF) {
+        let segs = 36;
+        let seg_w = rect.w / segs as f32;
+        for i in 0..segs {
+            let hue = (i as f32 + 0.5) / segs as f32 * 360.0;
+            let [r, g, b] = hsv_to_rgb(hue, 0.88, 0.95);
+            self.fill_rect(
+                RectF::new(rect.x + i as f32 * seg_w, rect.y, seg_w + 0.6, rect.h),
+                rgba(r, g, b, 1.0),
+            );
+        }
+        self.stroke_round(rect, 3.0, 1.0, rgba(255, 255, 255, 0.18));
+
+        let (hue, _, _) = rgb_to_hsv(state.settings.accent_rgb);
+        let marker_x = rect.x + (hue / 360.0).clamp(0.0, 1.0) * rect.w;
+        let [ar, ag, ab] = state.settings.accent_rgb;
+        let cy = rect.y + rect.h * 0.5;
+        self.brush.SetColor(&rgba(ar, ag, ab, 1.0));
+        self.rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: marker_x, y: cy },
+                radiusX: 7.5,
+                radiusY: 7.5,
+            },
+            &self.brush,
+        );
+        self.brush.SetColor(&rgba(255, 255, 255, 1.0));
+        self.rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: marker_x, y: cy },
+                radiusX: 7.5,
+                radiusY: 7.5,
+            },
+            &self.brush,
+            1.8,
+            None,
+        );
+
+        state.hits.push(HitRegion {
+            rect: RectF::new(rect.x - 6.0, rect.y - 6.0, rect.w + 12.0, rect.h + 12.0),
+            action: ControlAction::DragHueSpectrum,
+            cursor_ibeam: false,
+        });
+    }
+
+    unsafe fn draw_hex_box(
+        &self,
+        state: &mut AppState,
+        rect: RectF,
+        field: TextFieldId,
+        text: &str,
+        preview_rgb: [u8; 3],
+    ) {
+        let [ar, ag, ab] = state.settings.accent_rgb;
+        let ctrl_r = state.settings.control_radius();
+        let focused = state.focused_field.as_ref() == Some(&field);
+        self.fill_round(rect, ctrl_r, rgba(24, 24, 26, 1.0));
+        self.stroke_round(
+            rect,
+            ctrl_r,
+            1.0,
+            if focused {
+                rgba(ar, ag, ab, 1.0)
+            } else {
+                rgba(255, 255, 255, 0.14)
+            },
+        );
+        let swatch = RectF::new(rect.x + 6.0, rect.y + 6.0, rect.h - 12.0, rect.h - 12.0);
+        self.fill_round(swatch, 3.0, rgba(preview_rgb[0], preview_rgb[1], preview_rgb[2], 1.0));
+        self.stroke_round(swatch, 3.0, 1.0, rgba(255, 255, 255, 0.2));
+
+        let shown = if focused {
+            format!("{}|", text)
+        } else {
+            text.to_string()
+        };
+        self.draw_text(
+            &shown,
+            RectF::new(swatch.right() + 7.0, rect.y, rect.w - swatch.w - 16.0, rect.h),
+            &self.fmt_small,
+            rgba(242, 242, 244, 1.0),
+        );
+
+        state.hits.push(HitRegion {
+            rect,
+            action: ControlAction::FocusField(field),
+            cursor_ibeam: true,
         });
     }
 
@@ -560,7 +945,63 @@ impl Renderer {
         });
     }
 
-    unsafe fn draw_card_frame(&self, state: &AppState, rect: RectF, row_count: usize, row_h: f32) {
+    unsafe fn draw_swatches<F>(
+        &self,
+        state: &mut AppState,
+        right_edge: f32,
+        cy: f32,
+        swatches: &[[u8; 3]],
+        current: [u8; 3],
+        make_action: F,
+    ) where
+        F: Fn(usize) -> ControlAction,
+    {
+        for (i, sw) in swatches.iter().enumerate() {
+            let sx = right_edge - (swatches.len() - i) as f32 * 24.0 + 4.0;
+            let active = current == *sw;
+            self.brush.SetColor(&rgba(sw[0], sw[1], sw[2], 1.0));
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: sx + 8.0, y: cy },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                },
+                &self.brush,
+            );
+            if active {
+                self.brush.SetColor(&rgba(255, 255, 255, 1.0));
+                self.rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: sx + 8.0, y: cy },
+                        radiusX: 10.5,
+                        radiusY: 10.5,
+                    },
+                    &self.brush,
+                    1.5,
+                    None,
+                );
+            } else {
+                self.brush.SetColor(&rgba(255, 255, 255, 0.16));
+                self.rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: sx + 8.0, y: cy },
+                        radiusX: 8.2,
+                        radiusY: 8.2,
+                    },
+                    &self.brush,
+                    0.8,
+                    None,
+                );
+            }
+            state.hits.push(HitRegion {
+                rect: RectF::new(sx - 2.0, cy - 10.0, 20.0, 20.0),
+                action: make_action(i),
+                cursor_ibeam: false,
+            });
+        }
+    }
+
+    unsafe fn draw_card_frame(&self, state: &AppState, rect: RectF, row_heights: &[f32]) {
         let r = state.settings.card_radius();
         let card_bg = match state.settings.backdrop_material {
             BackdropMaterial::Acrylic => rgba(42, 44, 50, 0.90),
@@ -569,10 +1010,25 @@ impl Renderer {
         };
         self.fill_round(rect, r, card_bg);
         self.stroke_round(rect, r, 1.0, rgba(255, 255, 255, 0.07));
-        for i in 1..row_count {
-            let y = rect.y + i as f32 * row_h;
-            self.draw_line(rect.x + 1.0, y, rect.right() - 1.0, y, 1.0, rgba(255, 255, 255, 0.065));
+        let mut y = rect.y;
+        for (i, h) in row_heights.iter().enumerate() {
+            y += *h;
+            if i + 1 < row_heights.len() {
+                self.draw_line(
+                    rect.x + 1.0,
+                    y,
+                    rect.right() - 1.0,
+                    y,
+                    1.0,
+                    rgba(255, 255, 255, 0.065),
+                );
+            }
         }
+    }
+
+    unsafe fn draw_card_uniform(&self, state: &AppState, rect: RectF, row_count: usize, row_h: f32) {
+        let heights = vec![row_h; row_count];
+        self.draw_card_frame(state, rect, &heights);
     }
 
     unsafe fn draw_row_labels(
@@ -614,6 +1070,29 @@ impl Renderer {
         );
     }
 
+    unsafe fn draw_toggle_row(
+        &self,
+        state: &mut AppState,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        id: &'static str,
+        title: &str,
+        desc: &str,
+        checked: bool,
+        action: ControlAction,
+    ) {
+        let rr = RectF::new(x, y, w, h);
+        self.draw_row_labels(state, rr, id, title, desc, 64.0);
+        self.draw_toggle(
+            state,
+            RectF::new(rr.right() - 54.0, rr.y + h * 0.5 - 10.0, 38.0, 20.0),
+            checked,
+            action,
+        );
+    }
+
     pub unsafe fn render(&self, state: &mut AppState, width: f32, height: f32) -> Result<()> {
         state.hits.clear();
 
@@ -643,7 +1122,7 @@ impl Renderer {
         self.rt.BeginDraw();
         self.rt.Clear(Some(&bg));
 
-        // 1. Top title bar
+        // 1. Custom single title bar (no native duplicate caption bar)
         let tb = RectF::new(0.0, 0.0, width, TITLEBAR_H);
         self.fill_rect(tb, chrome_bg);
         self.draw_line(0.0, TITLEBAR_H, width, TITLEBAR_H, 1.0, rgba(255, 255, 255, 0.06));
@@ -652,7 +1131,6 @@ impl Renderer {
         if toggle_r.contains(state.hover_pos.0, state.hover_pos.1) {
             self.fill_round(toggle_r, 5.0, rgba(255, 255, 255, 0.08));
         }
-        // Minimal sidebar icon
         self.stroke_round(RectF::new(16.0, 15.0, 16.0, 12.0), 2.0, 1.2, rgba(208, 208, 214, 1.0));
         self.draw_line(21.5, 15.0, 21.5, 27.0, 1.2, rgba(208, 208, 214, 1.0));
         state.hits.push(HitRegion {
@@ -700,13 +1178,12 @@ impl Renderer {
         }
 
         self.draw_text(
-            state.active_page().title(),
-            RectF::new(112.0, 0.0, 320.0, TITLEBAR_H),
+            &format!("salahdesk  \u{00B7}  {}", state.active_page().title()),
+            RectF::new(112.0, 0.0, 360.0, TITLEBAR_H),
             &self.fmt_title,
             rgba(242, 242, 244, 1.0),
         );
 
-        // Native-style Windows caption buttons
         let min_r = RectF::new(width - CAPTION_BTN_W * 3.0, 0.0, CAPTION_BTN_W, TITLEBAR_H);
         let max_r = RectF::new(width - CAPTION_BTN_W * 2.0, 0.0, CAPTION_BTN_W, TITLEBAR_H);
         let cls_r = RectF::new(width - CAPTION_BTN_W, 0.0, CAPTION_BTN_W, TITLEBAR_H);
@@ -740,58 +1217,61 @@ impl Renderer {
             self.fill_rect(sb, chrome_bg);
             self.draw_line(SIDEBAR_W, TITLEBAR_H, SIDEBAR_W, height, 1.0, rgba(255, 255, 255, 0.06));
 
-            // App brand mark
+            // App brand mark (strictly salahdesk)
             let mark = RectF::new(14.0, TITLEBAR_H + 14.0, 22.0, 22.0);
             self.fill_round(mark, 6.0, rgba(ar, ag, ab, 1.0));
-            self.brush.SetColor(&rgba(255, 255, 255, 0.95));
+            self.brush.SetColor(&rgba(255, 255, 255, 0.96));
             self.rt.FillEllipse(
                 &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: mark.x + 11.0, y: mark.y + 11.0 },
-                    radiusX: 5.5,
-                    radiusY: 5.5,
+                    point: D2D_POINT_2F { x: mark.x + 11.0, y: mark.y + 11.5 },
+                    radiusX: 5.4,
+                    radiusY: 5.4,
                 },
                 &self.brush,
             );
             self.brush.SetColor(&rgba(ar, ag, ab, 1.0));
             self.rt.FillEllipse(
                 &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: mark.x + 13.5, y: mark.y + 9.0 },
-                    radiusX: 4.5,
-                    radiusY: 4.5,
+                    point: D2D_POINT_2F { x: mark.x + 13.4, y: mark.y + 9.4 },
+                    radiusX: 4.4,
+                    radiusY: 4.4,
                 },
                 &self.brush,
             );
             self.draw_text(
-                "SalahDesk",
+                "salahdesk",
                 RectF::new(44.0, TITLEBAR_H + 13.0, 150.0, 24.0),
                 &self.fmt_title,
                 rgba(242, 242, 244, 1.0),
             );
 
-            // Search settings box
+            // Search box
             let ctrl_r = state.settings.control_radius();
             let search_r = RectF::new(12.0, TITLEBAR_H + 46.0, SIDEBAR_W - 24.0, 30.0);
+            let search_focused = state.focused_field.as_ref() == Some(&TextFieldId::Search);
             self.fill_round(search_r, ctrl_r, rgba(24, 24, 26, 1.0));
             self.stroke_round(
                 search_r,
                 ctrl_r,
                 1.0,
-                if state.search_focused {
+                if search_focused {
                     rgba(ar, ag, ab, 1.0)
                 } else {
                     rgba(255, 255, 255, 0.10)
                 },
             );
-            let display_query = if state.search_query.is_empty() {
-                "Search settings"
+            let display_query = if state.search_query.is_empty() && !search_focused {
+                "Search settings".to_string()
+            } else if search_focused {
+                format!("{}|", state.search_query)
             } else {
-                &state.search_query
+                state.search_query.clone()
             };
             self.draw_text(
-                display_query,
+                &display_query,
                 RectF::new(search_r.x + 10.0, search_r.y, search_r.w - 38.0, search_r.h),
                 &self.fmt_small,
-                if state.search_query.is_empty() {
+                if state.search_query.is_empty() && !search_focused {
                     rgba(128, 128, 136, 1.0)
                 } else {
                     rgba(242, 242, 244, 1.0)
@@ -808,11 +1288,11 @@ impl Renderer {
             }
             state.hits.push(HitRegion {
                 rect: search_r,
-                action: ControlAction::FocusSearch,
+                action: ControlAction::FocusField(TextFieldId::Search),
                 cursor_ibeam: true,
             });
 
-            // Navigation list OR live search results
+            // Navigation or search results
             let query = state.search_query.trim().to_lowercase();
             let mut nav_y = TITLEBAR_H + 88.0;
             if !query.is_empty() {
@@ -911,11 +1391,11 @@ impl Renderer {
             }
 
             self.draw_line(0.0, height - 34.0, SIDEBAR_W, height - 34.0, 1.0, rgba(255, 255, 255, 0.05));
-            self.draw_text("Settings", RectF::new(16.0, height - 34.0, 120.0, 34.0), &self.fmt_small, rgba(120, 120, 128, 1.0));
+            self.draw_text("salahdesk", RectF::new(16.0, height - 34.0, 120.0, 34.0), &self.fmt_small, rgba(120, 120, 128, 1.0));
             self.draw_text("v1.0.0", RectF::new(SIDEBAR_W - 76.0, height - 34.0, 60.0, 34.0), &self.fmt_small_right, rgba(120, 120, 128, 1.0));
         }
 
-        // 3. Left-aligned ~665px settings content area (preserving large quiet area on the right!)
+        // 3. Content area
         let content_area = RectF::new(sidebar_w, TITLEBAR_H, width - sidebar_w, height - TITLEBAR_H);
         let col_x = sidebar_w + 36.0;
         let col_w = (content_area.w - 72.0).clamp(320.0, CONTENT_MAX_W);
@@ -946,17 +1426,26 @@ impl Renderer {
             PageId::General => {
                 self.draw_section_heading(col_x, y, col_w, "Startup");
                 y += 26.0;
-                let c1 = RectF::new(col_x, y, col_w, row_h * 3.0);
-                self.draw_card_frame(state, c1, 3, row_h);
-                self.draw_toggle_row(state, c1.x, y, col_w, row_h, "gen-startup", "Launch at Windows startup", "Automatically start SalahDesk in the background when you sign in.", state.settings.launch_at_startup, ControlAction::ToggleStartup);
-                self.draw_toggle_row(state, c1.x, y + row_h, col_w, row_h, "gen-min", "Start minimized to system tray", "Keep the settings window hidden on startup while tracking runs.", state.settings.start_minimized, ControlAction::ToggleStartMinimized);
-                self.draw_toggle_row(state, c1.x, y + row_h * 2.0, col_w, row_h, "gen-close", "Close button minimizes to tray", "Hide this window to the notification area instead of exiting.", state.settings.close_to_tray, ControlAction::ToggleCloseToTray);
+                let c1 = RectF::new(col_x, y, col_w, row_h);
+                self.draw_card_uniform(state, c1, 1, row_h);
+                self.draw_toggle_row(
+                    state,
+                    c1.x,
+                    y,
+                    col_w,
+                    row_h,
+                    "gen-startup",
+                    "Launch at Windows startup",
+                    "Automatically start salahdesk in the background when you sign in.",
+                    state.settings.launch_at_startup,
+                    ControlAction::ToggleStartup,
+                );
                 y += c1.h + 22.0;
 
                 self.draw_section_heading(col_x, y, col_w, "Regional & Time");
                 y += 26.0;
                 let c2 = RectF::new(col_x, y, col_w, row_h * 4.0);
-                self.draw_card_frame(state, c2, 4, row_h);
+                self.draw_card_uniform(state, c2, 4, row_h);
                 let r0 = RectF::new(c2.x, y, col_w, row_h);
                 self.draw_row_labels(state, r0, "gen-clock", "Time format", "Applies across prayer schedules, alerts, and the desktop widget.", 160.0);
                 self.draw_segmented(state, r0.right() - 16.0, r0.y + row_h * 0.5, &[
@@ -972,22 +1461,20 @@ impl Renderer {
 
                 self.draw_section_heading(col_x, y, col_w, "Application");
                 y += 26.0;
-                let c3 = RectF::new(col_x, y, col_w, row_h * 3.0);
-                self.draw_card_frame(state, c3, 3, row_h);
-                self.draw_toggle_row(state, c3.x, y, col_w, row_h, "gen-upd", "Check for updates automatically", "Periodically check for new SalahDesk releases.", state.settings.auto_check_updates, ControlAction::ToggleAutoUpdates);
+                let c3 = RectF::new(col_x, y, col_w, row_h * 2.0);
+                self.draw_card_uniform(state, c3, 2, row_h);
+                let u0 = RectF::new(c3.x, y, col_w, row_h);
+                self.draw_row_labels(state, u0, "gen-ver", "salahdesk version 1.0.0", "Settings are saved locally in AppData\\salahdesk\\settings.json. Closing this window releases all UI memory.", 16.0);
                 let u1 = RectF::new(c3.x, y + row_h, col_w, row_h);
-                self.draw_row_labels(state, u1, "gen-ver", "SalahDesk version 1.0.0", "Settings are saved locally in AppData\\SalahDesk\\settings.json.", 160.0);
-                self.draw_button(state, RectF::new(u1.right() - 140.0, u1.y + row_h * 0.5 - 14.0, 124.0, 28.0), "Check updates", false, ControlAction::CheckUpdates);
-                let u2 = RectF::new(c3.x, y + row_h * 2.0, col_w, row_h);
-                self.draw_row_labels(state, u2, "gen-reset", "Reset preferences", "Restore all settings to their factory defaults.", 140.0);
-                self.draw_button(state, RectF::new(u2.right() - 128.0, u2.y + row_h * 0.5 - 14.0, 112.0, 28.0), "Reset defaults", true, ControlAction::ResetDefaults);
+                self.draw_row_labels(state, u1, "gen-reset", "Reset preferences", "Restore all settings to their factory defaults.", 140.0);
+                self.draw_button(state, RectF::new(u1.right() - 128.0, u1.y + row_h * 0.5 - 14.0, 112.0, 28.0), "Reset defaults", true, ControlAction::ResetDefaults);
                 y += c3.h + 36.0;
             }
             PageId::PrayerTimes => {
                 self.draw_section_heading(col_x, y, col_w, "Schedule Engine");
                 y += 26.0;
                 let c1 = RectF::new(col_x, y, col_w, row_h * 4.0);
-                self.draw_card_frame(state, c1, 4, row_h);
+                self.draw_card_uniform(state, c1, 4, row_h);
                 let r0 = RectF::new(c1.x, y, col_w, row_h);
                 self.draw_row_labels(state, r0, "pt-method", "Calculation method", "Click to cycle regional Fajr/Isha astronomical conventions.", 210.0);
                 self.draw_button(state, RectF::new(r0.right() - 204.0, r0.y + row_h * 0.5 - 14.0, 188.0, 28.0), state.settings.calculation_method.label(), false, ControlAction::CycleMethod);
@@ -1009,7 +1496,7 @@ impl Renderer {
                 y += 26.0;
                 let off_rh = 46.0;
                 let c2 = RectF::new(col_x, y, col_w, off_rh * 6.0);
-                self.draw_card_frame(state, c2, 6, off_rh);
+                self.draw_card_uniform(state, c2, 6, off_rh);
                 let offs = [
                     state.settings.offsets.fajr,
                     state.settings.offsets.sunrise,
@@ -1030,84 +1517,134 @@ impl Renderer {
                 y += 50.0;
             }
             PageId::Appearance => {
-                self.draw_section_heading(col_x, y, col_w, "Theme & Material");
+                // Section 1: Accent & Theme (with visual hue spectrum picker + HEX box)
+                self.draw_section_heading(col_x, y, col_w, "Accent & Theme");
                 y += 26.0;
-                let c1 = RectF::new(col_x, y, col_w, row_h * 3.0);
-                self.draw_card_frame(state, c1, 3, row_h);
-                let r0 = RectF::new(c1.x, y, col_w, row_h);
-                self.draw_row_labels(state, r0, "app-accent", "Accent color", "Active sidebar highlight, toggles, sliders, and widget countdown.", 220.0);
-                for (i, sw) in ACCENT_SWATCHES.iter().enumerate() {
-                    let sx = r0.right() - 16.0 - (ACCENT_SWATCHES.len() - i) as f32 * 26.0 + 4.0;
-                    let cy = r0.y + row_h * 0.5;
-                    let active = state.settings.accent_rgb == *sw;
-                    self.brush.SetColor(&rgba(sw[0], sw[1], sw[2], 1.0));
-                    self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx + 9.0, y: cy }, radiusX: 9.0, radiusY: 9.0 }, &self.brush);
-                    if active {
-                        self.brush.SetColor(&rgba(255, 255, 255, 1.0));
-                        self.rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx + 9.0, y: cy }, radiusX: 11.5, radiusY: 11.5 }, &self.brush, 1.5, None);
-                    }
-                    state.hits.push(HitRegion { rect: RectF::new(sx - 2.0, cy - 11.0, 22.0, 22.0), action: ControlAction::SetAccent(i), cursor_ibeam: false });
-                }
-                let r1 = RectF::new(c1.x, y + row_h, col_w, row_h);
-                self.draw_row_labels(state, r1, "app-mat", "Window material", "DWM backdrop treatment for the settings window.", 210.0);
-                self.draw_segmented(state, r1.right() - 16.0, r1.y + row_h * 0.5, &[
+                let accent_picker_h = 104.0;
+                let c1_heights = [accent_picker_h, row_h, row_h, row_h];
+                let c1_total: f32 = c1_heights.iter().sum();
+                let c1 = RectF::new(col_x, y, col_w, c1_total);
+                self.draw_card_frame(state, c1, &c1_heights);
+
+                let a0 = RectF::new(c1.x, y, col_w, accent_picker_h);
+                self.draw_row_labels(state, RectF::new(a0.x, a0.y, col_w, 58.0), "app-accent", "Custom accent color", "Pick a preset, drag the color spectrum, or enter a HEX value.", 300.0);
+                let accent_hex = state.accent_hex.clone();
+                let accent_rgb = state.settings.accent_rgb;
+                self.draw_swatches(state, a0.right() - 128.0, a0.y + 30.0, &ACCENT_SWATCHES, accent_rgb, ControlAction::SetAccentSwatch);
+                self.draw_hex_box(state, RectF::new(a0.right() - 116.0, a0.y + 16.0, 100.0, 28.0), TextFieldId::AccentHex, &accent_hex, accent_rgb);
+                self.draw_hue_spectrum(state, RectF::new(a0.x + 16.0, a0.y + 68.0, col_w - 32.0, 18.0));
+
+                let mut cy = y + accent_picker_h;
+                let m0 = RectF::new(c1.x, cy, col_w, row_h);
+                self.draw_row_labels(state, m0, "app-mat", "Settings window material", "DWM backdrop treatment for this settings window.", 220.0);
+                self.draw_segmented(state, m0.right() - 16.0, m0.y + row_h * 0.5, &[
                     ("Mica", state.settings.backdrop_material == BackdropMaterial::Mica, ControlAction::SetBackdrop(0)),
                     ("Acrylic", state.settings.backdrop_material == BackdropMaterial::Acrylic, ControlAction::SetBackdrop(1)),
                     ("Solid", state.settings.backdrop_material == BackdropMaterial::Solid, ControlAction::SetBackdrop(2)),
                 ]);
-                let r2 = RectF::new(c1.x, y + row_h * 2.0, col_w, row_h);
-                self.draw_row_labels(state, r2, "app-corner", "Corner radius", "Adjust roundness on cards, controls, and nav highlights.", 230.0);
-                self.draw_segmented(state, r2.right() - 16.0, r2.y + row_h * 0.5, &[
-                    ("Rounded", state.settings.corner_style == CornerStyle::Rounded, ControlAction::SetCorners(0)),
-                    ("Compact", state.settings.corner_style == CornerStyle::Compact, ControlAction::SetCorners(1)),
-                    ("Sharp", state.settings.corner_style == CornerStyle::Sharp, ControlAction::SetCorners(2)),
-                ]);
-                y += c1.h + 22.0;
+                cy += row_h;
 
-                self.draw_section_heading(col_x, y, col_w, "Layout & Typography");
-                y += 26.0;
-                let c2 = RectF::new(col_x, y, col_w, row_h * 2.0);
-                self.draw_card_frame(state, c2, 2, row_h);
-                let l0 = RectF::new(c2.x, y, col_w, row_h);
-                self.draw_row_labels(state, l0, "app-density", "Interface density", "Adjust vertical row padding across settings cards.", 200.0);
-                self.draw_segmented(state, l0.right() - 16.0, l0.y + row_h * 0.5, &[
+                let d0 = RectF::new(c1.x, cy, col_w, row_h);
+                self.draw_row_labels(state, d0, "app-density", "Settings density", "Adjust vertical row padding across settings cards.", 200.0);
+                self.draw_segmented(state, d0.right() - 16.0, d0.y + row_h * 0.5, &[
                     ("Comfortable", state.settings.density == DensityMode::Comfortable, ControlAction::SetDensity(false)),
                     ("Compact", state.settings.density == DensityMode::Compact, ControlAction::SetDensity(true)),
                 ]);
-                let l1 = RectF::new(c2.x, y + row_h, col_w, row_h);
-                self.draw_row_labels(state, l1, "app-scale", "Settings text scale", "Scale settings pane layout preferences for high-DPI monitors.", 220.0);
-                self.draw_slider(state, l1.right() - 210.0, l1.y + row_h * 0.5, 140.0, state.settings.ui_scale, 90, 120, "%", ControlAction::DragUiScale);
+                cy += row_h;
+
+                let s0 = RectF::new(c1.x, cy, col_w, row_h);
+                self.draw_row_labels(state, s0, "app-uiscale", "Settings text scale", "Scale settings pane layout preferences for high-DPI monitors.", 220.0);
+                let ui_scale_lbl = format!("{}%", state.settings.ui_scale);
+                self.draw_slider(state, s0.right() - 210.0, s0.y + row_h * 0.5, 140.0, state.settings.ui_scale, 90, 120, &ui_scale_lbl, ControlAction::DragUiScale);
+                y += c1.h + 22.0;
+
+                // Section 2: Widget Typography
+                self.draw_section_heading(col_x, y, col_w, "Widget Typography");
+                y += 26.0;
+                let c2 = RectF::new(col_x, y, col_w, row_h * 4.0);
+                self.draw_card_uniform(state, c2, 4, row_h);
+
+                let t0 = RectF::new(c2.x, y, col_w, row_h);
+                self.draw_row_labels(state, t0, "app-font", "Font family", "Click to cycle installed Windows system typefaces.", 210.0);
+                self.draw_button(state, RectF::new(t0.right() - 196.0, t0.y + row_h * 0.5 - 14.0, 180.0, 28.0), FONT_FAMILIES[state.settings.font_family_index % FONT_FAMILIES.len()], false, ControlAction::CycleFontFamily);
+
+                let t1 = RectF::new(c2.x, y + row_h, col_w, row_h);
+                self.draw_row_labels(state, t1, "app-wscale", "Font size scale", "Resize prayer widget typography independently (75%–140%).", 220.0);
+                let ws_lbl = format!("{}%", state.settings.widget_text_scale);
+                self.draw_slider(state, t1.right() - 210.0, t1.y + row_h * 0.5, 140.0, state.settings.widget_text_scale, 75, 140, &ws_lbl, ControlAction::DragWidgetTextScale);
+
+                let t2 = RectF::new(c2.x, y + row_h * 2.0, col_w, row_h);
+                self.draw_row_labels(state, t2, "app-weight", "Font weight", "Click to cycle typography weight on the prayer widget.", 160.0);
+                self.draw_button(state, RectF::new(t2.right() - 136.0, t2.y + row_h * 0.5 - 14.0, 120.0, 28.0), state.settings.widget_font_weight.label(), false, ControlAction::CycleFontWeight);
+
+                let t3 = RectF::new(c2.x, y + row_h * 3.0, col_w, row_h);
+                self.draw_row_labels(state, t3, "app-spacing", "Letter spacing", "Adjust character tracking on widget text (-0.5 to +3.0 px).", 220.0);
+                let ls_lbl = format!("{:+.1}px", state.settings.widget_letter_spacing as f32 / 10.0);
+                self.draw_slider(state, t3.right() - 210.0, t3.y + row_h * 0.5, 140.0, state.settings.widget_letter_spacing, -5, 30, &ls_lbl, ControlAction::DragLetterSpacing);
                 y += c2.h + 22.0;
 
-                self.draw_section_heading(col_x, y, col_w, "Prayer Widget");
+                // Section 3: Background & Border
+                self.draw_section_heading(col_x, y, col_w, "Widget Background & Border");
                 y += 26.0;
-                let c3 = RectF::new(col_x, y, col_w, row_h * 4.0);
-                self.draw_card_frame(state, c3, 4, row_h);
-                let w0 = RectF::new(c3.x, y, col_w, row_h);
-                self.draw_row_labels(state, w0, "app-opacity", "Widget opacity", "Adjust translucency of the floating desktop prayer widget.", 220.0);
-                self.draw_slider(state, w0.right() - 210.0, w0.y + row_h * 0.5, 140.0, state.settings.widget_opacity, 45, 100, "%", ControlAction::DragWidgetOpacity);
-                let w1 = RectF::new(c3.x, y + row_h, col_w, row_h);
-                self.draw_row_labels(state, w1, "app-wscale", "Widget text scale", "Resize prayer widget typography independently.", 220.0);
-                self.draw_slider(state, w1.right() - 210.0, w1.y + row_h * 0.5, 140.0, state.settings.widget_text_scale, 85, 120, "%", ControlAction::DragWidgetTextScale);
-                self.draw_toggle_row(state, c3.x, y + row_h * 2.0, col_w, row_h, "app-arabic", "Show Arabic prayer names", "Display Arabic script beside English prayer names on the widget.", state.settings.show_arabic_names, ControlAction::ToggleArabicNames);
-                self.draw_toggle_row(state, c3.x, y + row_h * 3.0, col_w, row_h, "app-sunrise", "Show Sunrise row on widget", "Include Sunrise / Shuruq between Fajr and Dhuhr.", state.settings.show_sunrise_on_widget, ControlAction::ToggleShowSunrise);
-                y += c3.h + 36.0;
+                let c3 = RectF::new(col_x, y, col_w, row_h * 6.0);
+                self.draw_card_uniform(state, c3, 6, row_h);
+
+                let b0 = RectF::new(c3.x, y, col_w, row_h);
+                self.draw_row_labels(state, b0, "app-bg", "Background color", "Customize dark surface fill with a preset or HEX code.", 280.0);
+                let bg_hex = state.bg_hex.clone();
+                let bg_rgb = state.settings.widget_bg_rgb;
+                self.draw_swatches(state, b0.right() - 128.0, b0.y + row_h * 0.5, &BG_SWATCHES, bg_rgb, ControlAction::SetBgSwatch);
+                self.draw_hex_box(state, RectF::new(b0.right() - 116.0, b0.y + row_h * 0.5 - 14.0, 100.0, 28.0), TextFieldId::BgHex, &bg_hex, bg_rgb);
+
+                let b1 = RectF::new(c3.x, y + row_h, col_w, row_h);
+                self.draw_row_labels(state, b1, "app-opacity", "Opacity / transparency", "Adjust translucency of the desktop prayer widget.", 220.0);
+                let op_lbl = format!("{}%", state.settings.widget_opacity);
+                self.draw_slider(state, b1.right() - 210.0, b1.y + row_h * 0.5, 140.0, state.settings.widget_opacity, 20, 100, &op_lbl, ControlAction::DragWidgetOpacity);
+
+                self.draw_toggle_row(state, c3.x, y + row_h * 2.0, col_w, row_h, "app-blur", "Blur / acrylic backdrop", "Enable DWM translucent blur behind the desktop widget.", state.settings.widget_blur_enabled, ControlAction::ToggleWidgetBlur);
+
+                self.draw_toggle_row(state, c3.x, y + row_h * 3.0, col_w, row_h, "app-border", "Show border / stroke", "Draw a crisp rounded outline around the widget frame.", state.settings.widget_border_enabled, ControlAction::ToggleWidgetBorder);
+
+                let b4 = RectF::new(c3.x, y + row_h * 4.0, col_w, row_h);
+                self.draw_row_labels(state, b4, "app-bthick", "Border thickness", "Outline stroke width in pixels (0–4 px).", 220.0);
+                let bt_lbl = format!("{}px", state.settings.widget_border_thickness);
+                self.draw_slider(state, b4.right() - 210.0, b4.y + row_h * 0.5, 140.0, state.settings.widget_border_thickness, 0, 4, &bt_lbl, ControlAction::DragBorderThickness);
+
+                let b5 = RectF::new(c3.x, y + row_h * 5.0, col_w, row_h);
+                self.draw_row_labels(state, b5, "app-bcolor", "Border color", "Customize stroke color with a preset or HEX code.", 280.0);
+                let border_hex = state.border_hex.clone();
+                let border_rgb = state.settings.widget_border_rgb;
+                self.draw_swatches(state, b5.right() - 128.0, b5.y + row_h * 0.5, &BORDER_SWATCHES, border_rgb, ControlAction::SetBorderSwatch);
+                self.draw_hex_box(state, RectF::new(b5.right() - 116.0, b5.y + row_h * 0.5 - 14.0, 100.0, 28.0), TextFieldId::BorderHex, &border_hex, border_rgb);
+                y += c3.h + 22.0;
+
+                // Section 4: Content Toggles
+                self.draw_section_heading(col_x, y, col_w, "Content Toggles");
+                y += 26.0;
+                let c4 = RectF::new(col_x, y, col_w, row_h * 6.0);
+                self.draw_card_uniform(state, c4, 6, row_h);
+                self.draw_toggle_row(state, c4.x, y, col_w, row_h, "app-header", "Show city header", "Display active city name at the top of the widget.", state.settings.show_city_header, ControlAction::ToggleCityHeader);
+                self.draw_toggle_row(state, c4.x, y + row_h, col_w, row_h, "app-cd", "Show countdown to next prayer", "Display next prayer hero label, timer, and progress bar.", state.settings.show_countdown, ControlAction::ToggleShowCountdown);
+                self.draw_toggle_row(state, c4.x, y + row_h * 2.0, col_w, row_h, "app-names", "Show prayer name labels", "Show English prayer names beside each time.", state.settings.show_prayer_names, ControlAction::ToggleShowPrayerNames);
+                self.draw_toggle_row(state, c4.x, y + row_h * 3.0, col_w, row_h, "app-arabic", "Show Arabic / English dual labels", "Display Arabic script beside English prayer names.", state.settings.show_arabic_names, ControlAction::ToggleArabicNames);
+                self.draw_toggle_row(state, c4.x, y + row_h * 4.0, col_w, row_h, "app-icons", "Show icons per prayer", "Display clean geometric sun, horizon, and moon glyphs.", state.settings.show_prayer_icons, ControlAction::TogglePrayerIcons);
+                self.draw_toggle_row(state, c4.x, y + row_h * 5.0, col_w, row_h, "app-sunrise", "Show Sunrise row", "Include Sunrise / Shuruq between Fajr and Dhuhr.", state.settings.show_sunrise_on_widget, ControlAction::ToggleShowSunrise);
+                y += c4.h + 36.0;
             }
             PageId::Location => {
                 self.draw_section_heading(col_x, y, col_w, "Active Location");
                 y += 26.0;
-                let c1 = RectF::new(col_x, y, col_w, row_h * 2.0);
-                self.draw_card_frame(state, c1, 2, row_h);
+                let c1 = RectF::new(col_x, y, col_w, row_h);
+                self.draw_card_uniform(state, c1, 1, row_h);
                 let r0 = RectF::new(c1.x, y, col_w, row_h);
                 self.draw_row_labels(state, r0, "loc-city", "City preset", &format!("{}, {} — click to cycle preset city.", state.settings.city_name, state.settings.country_name), 180.0);
                 self.draw_button(state, RectF::new(r0.right() - 166.0, r0.y + row_h * 0.5 - 14.0, 150.0, 28.0), CITY_PRESETS[state.settings.city_index % CITY_PRESETS.len()].city, false, ControlAction::CycleCity);
-                self.draw_toggle_row(state, c1.x, y + row_h, col_w, row_h, "loc-auto", "Automatic location detection", "Update coordinates automatically using Windows Location Services.", state.settings.auto_detect_location, ControlAction::ToggleAutoDetect);
                 y += c1.h + 22.0;
 
                 self.draw_section_heading(col_x, y, col_w, "Coordinates");
                 y += 26.0;
                 let c2 = RectF::new(col_x, y, col_w, row_h * 4.0);
-                self.draw_card_frame(state, c2, 4, row_h);
+                self.draw_card_uniform(state, c2, 4, row_h);
                 let l0 = RectF::new(c2.x, y, col_w, row_h);
                 self.draw_row_labels(state, l0, "loc-lat", "Latitude", "Decimal degrees from -90 (S) to +90 (N).", 130.0);
                 self.draw_stepper(state, l0.right() - 16.0, l0.y + row_h * 0.5, &format!("{:.1}\u{00B0}", state.settings.latitude), ControlAction::StepLatitude(-1), ControlAction::StepLatitude(1));
@@ -1125,7 +1662,7 @@ impl Renderer {
                 self.draw_section_heading(col_x, y, col_w, "Qibla Direction");
                 y += 26.0;
                 let qc = RectF::new(col_x, y, col_w, 92.0);
-                self.draw_card_frame(state, qc, 1, 92.0);
+                self.draw_card_uniform(state, qc, 1, 92.0);
                 let qibla = calculate_qibla_bearing(state.settings.latitude, state.settings.longitude);
                 self.draw_text("Direction to Makkah", RectF::new(qc.x + 16.0, qc.y + 18.0, 260.0, 20.0), &self.fmt_body, rgba(242, 242, 244, 1.0));
                 self.draw_text(
@@ -1149,45 +1686,55 @@ impl Renderer {
                 y += qc.h + 36.0;
             }
             PageId::DesktopMode => {
-                self.draw_section_heading(col_x, y, col_w, "Placement");
+                self.draw_section_heading(col_x, y, col_w, "Layout & Spacing");
                 y += 26.0;
                 let c1 = RectF::new(col_x, y, col_w, row_h * 5.0);
-                self.draw_card_frame(state, c1, 5, row_h);
-                self.draw_toggle_row(state, c1.x, y, col_w, row_h, "dm-prev", "Show desktop widget", "Display the floating SalahDesk prayer widget on your desktop.", state.settings.show_widget_preview, ControlAction::ToggleWidgetPreview);
+                self.draw_card_uniform(state, c1, 5, row_h);
+                self.draw_toggle_row(state, c1.x, y, col_w, row_h, "dm-vis", "Show desktop widget", "Pinned to the desktop layer so Win+D keeps it visible while normal windows cover it.", state.settings.show_widget, ControlAction::ToggleWidgetVisible);
                 let r1 = RectF::new(c1.x, y + row_h, col_w, row_h);
-                self.draw_row_labels(state, r1, "dm-mode", "Display mode", "Choose how the widget integrates with the desktop.", 290.0);
+                self.draw_row_labels(state, r1, "dm-layout", "Widget layout", "Switch between vertical card, horizontal bar, and compact strip.", 270.0);
                 self.draw_segmented(state, r1.right() - 16.0, r1.y + row_h * 0.5, &[
-                    ("Floating", state.settings.display_mode == DisplayMode::Floating, ControlAction::SetDisplayMode(0)),
-                    ("Pinned", state.settings.display_mode == DisplayMode::Pinned, ControlAction::SetDisplayMode(1)),
-                    ("Ticker", state.settings.display_mode == DisplayMode::Ticker, ControlAction::SetDisplayMode(2)),
-                    ("Tray", state.settings.display_mode == DisplayMode::TrayOnly, ControlAction::SetDisplayMode(3)),
+                    ("Vertical", state.settings.widget_layout == WidgetLayout::Vertical, ControlAction::SetWidgetLayout(0)),
+                    ("Horizontal", state.settings.widget_layout == WidgetLayout::Horizontal, ControlAction::SetWidgetLayout(1)),
+                    ("Compact", state.settings.widget_layout == WidgetLayout::Compact, ControlAction::SetWidgetLayout(2)),
                 ]);
                 let r2 = RectF::new(c1.x, y + row_h * 2.0, col_w, row_h);
-                self.draw_row_labels(state, r2, "dm-corner", "Screen anchor corner", "Default corner where the prayer widget rests.", 160.0);
-                self.draw_button(state, RectF::new(r2.right() - 144.0, r2.y + row_h * 0.5 - 14.0, 128.0, 28.0), state.settings.screen_corner.label(), false, ControlAction::CycleScreenCorner);
+                self.draw_row_labels(state, r2, "dm-pad", "Widget padding", "Inner spacing around widget contents (6–28 px).", 220.0);
+                let pad_lbl = format!("{}px", state.settings.widget_padding);
+                self.draw_slider(state, r2.right() - 210.0, r2.y + row_h * 0.5, 140.0, state.settings.widget_padding, 6, 28, &pad_lbl, ControlAction::DragWidgetPadding);
                 let r3 = RectF::new(c1.x, y + row_h * 3.0, col_w, row_h);
-                self.draw_row_labels(state, r3, "dm-mon", "Target monitor", "Display that hosts the desktop prayer widget.", 180.0);
-                self.draw_button(state, RectF::new(r3.right() - 164.0, r3.y + row_h * 0.5 - 14.0, 148.0, 28.0), state.settings.target_monitor.label(), false, ControlAction::CycleTargetMonitor);
+                self.draw_row_labels(state, r3, "dm-rad", "Corner radius", "Roundness of widget frame and cards (0–24 px).", 220.0);
+                let rad_lbl = format!("{}px", state.settings.widget_corner_radius);
+                self.draw_slider(state, r3.right() - 210.0, r3.y + row_h * 0.5, 140.0, state.settings.widget_corner_radius, 0, 24, &rad_lbl, ControlAction::DragCornerRadius);
                 let r4 = RectF::new(c1.x, y + row_h * 4.0, col_w, row_h);
-                self.draw_row_labels(state, r4, "dm-margin", "Edge margin offset", "Distance between widget frame and screen edge.", 220.0);
-                self.draw_slider(state, r4.right() - 210.0, r4.y + row_h * 0.5, 140.0, state.settings.edge_margin_px, 8, 64, "px", ControlAction::DragEdgeMargin);
+                self.draw_row_labels(state, r4, "dm-gap", "Item spacing", "Gap between prayer rows or horizontal cells (0–14 px).", 220.0);
+                let gap_lbl = format!("{}px", state.settings.widget_item_spacing);
+                self.draw_slider(state, r4.right() - 210.0, r4.y + row_h * 0.5, 140.0, state.settings.widget_item_spacing, 0, 14, &gap_lbl, ControlAction::DragItemSpacing);
                 y += c1.h + 22.0;
 
-                self.draw_section_heading(col_x, y, col_w, "Window Behavior");
+                self.draw_section_heading(col_x, y, col_w, "Positioning");
                 y += 26.0;
-                let c2 = RectF::new(col_x, y, col_w, row_h * 4.0);
-                self.draw_card_frame(state, c2, 4, row_h);
-                self.draw_toggle_row(state, c2.x, y, col_w, row_h, "dm-top", "Always on top", "Keep the floating widget above standard application windows.", state.settings.always_on_top, ControlAction::ToggleAlwaysOnTop);
-                self.draw_toggle_row(state, c2.x, y + row_h, col_w, row_h, "dm-click", "Click-through mode", "Pass mouse clicks through the widget to windows beneath.", state.settings.click_through, ControlAction::ToggleClickThrough);
-                self.draw_toggle_row(state, c2.x, y + row_h * 2.0, col_w, row_h, "dm-snap", "Snap to screen edges", "Magnetically dock the widget near monitor borders.", state.settings.snap_to_edges, ControlAction::ToggleSnapToEdges);
-                self.draw_toggle_row(state, c2.x, y + row_h * 3.0, col_w, row_h, "dm-lock", "Lock widget position", "Prevent accidental dragging while working nearby.", state.settings.lock_position, ControlAction::ToggleLockPosition);
+                let c2 = RectF::new(col_x, y, col_w, row_h * 5.0);
+                self.draw_card_uniform(state, c2, 5, row_h);
+                let p0 = RectF::new(c2.x, y, col_w, row_h);
+                self.draw_row_labels(state, p0, "dm-corner", "Default anchor corner", "Starting corner when position is reset.", 160.0);
+                self.draw_button(state, RectF::new(p0.right() - 144.0, p0.y + row_h * 0.5 - 14.0, 128.0, 28.0), state.settings.screen_corner.label(), false, ControlAction::CycleScreenCorner);
+                let p1 = RectF::new(c2.x, y + row_h, col_w, row_h);
+                self.draw_row_labels(state, p1, "dm-margin", "Edge margin offset", "Distance between widget frame and screen edge.", 220.0);
+                let m_lbl = format!("{}px", state.settings.edge_margin_px);
+                self.draw_slider(state, p1.right() - 210.0, p1.y + row_h * 0.5, 140.0, state.settings.edge_margin_px, 8, 64, &m_lbl, ControlAction::DragEdgeMargin);
+                self.draw_toggle_row(state, c2.x, y + row_h * 2.0, col_w, row_h, "dm-snap", "Snap to grid and edges", "Magnetically align to screen edges or a 16px grid while dragging.", state.settings.snap_to_edges, ControlAction::ToggleSnapToEdges);
+                self.draw_toggle_row(state, c2.x, y + row_h * 3.0, col_w, row_h, "dm-lock", "Lock widget position", "Prevent accidental dragging on the desktop.", state.settings.lock_position, ControlAction::ToggleLockPosition);
+                let p4 = RectF::new(c2.x, y + row_h * 4.0, col_w, row_h);
+                self.draw_row_labels(state, p4, "dm-resetpos", "Reset widget position", "Return the widget to its default anchor corner.", 150.0);
+                self.draw_button(state, RectF::new(p4.right() - 140.0, p4.y + row_h * 0.5 - 14.0, 124.0, 28.0), "Reset position", false, ControlAction::ResetWidgetPosition);
                 y += c2.h + 36.0;
             }
             PageId::Notifications => {
                 self.draw_section_heading(col_x, y, col_w, "Alerts & Sound");
                 y += 26.0;
                 let c1 = RectF::new(col_x, y, col_w, row_h * 6.0);
-                self.draw_card_frame(state, c1, 6, row_h);
+                self.draw_card_uniform(state, c1, 6, row_h);
                 self.draw_toggle_row(state, c1.x, y, col_w, row_h, "not-enabled", "Enable prayer reminders", "Show desktop toast notifications when prayer times arrive.", state.settings.notifications_enabled, ControlAction::ToggleNotifications);
                 let r1 = RectF::new(c1.x, y + row_h, col_w, row_h);
                 self.draw_row_labels(state, r1, "not-lead", "Reminder lead time", "Advance notice sent before the scheduled prayer time.", 280.0);
@@ -1200,11 +1747,13 @@ impl Renderer {
                 ]);
                 let r2 = RectF::new(c1.x, y + row_h * 2.0, col_w, row_h);
                 self.draw_row_labels(state, r2, "not-dur", "Banner duration", "Seconds before the notification banner auto-dismisses.", 220.0);
-                self.draw_slider(state, r2.right() - 210.0, r2.y + row_h * 0.5, 140.0, state.settings.toast_duration_seconds, 3, 20, "s", ControlAction::DragToastDuration);
+                let d_lbl = format!("{}s", state.settings.toast_duration_seconds);
+                self.draw_slider(state, r2.right() - 210.0, r2.y + row_h * 0.5, 140.0, state.settings.toast_duration_seconds, 3, 20, &d_lbl, ControlAction::DragToastDuration);
                 self.draw_toggle_row(state, c1.x, y + row_h * 3.0, col_w, row_h, "not-adhan", "Play adhan audio chime", "Play gentle audio alert alongside prayer notifications.", state.settings.play_adhan_audio, ControlAction::TogglePlayAdhan);
                 let r4 = RectF::new(c1.x, y + row_h * 4.0, col_w, row_h);
-                self.draw_row_labels(state, r4, "not-vol", "Audio volume", "Independent volume for SalahDesk reminder audio.", 220.0);
-                self.draw_slider(state, r4.right() - 210.0, r4.y + row_h * 0.5, 140.0, state.settings.adhan_volume, 10, 100, "%", ControlAction::DragAdhanVolume);
+                self.draw_row_labels(state, r4, "not-vol", "Audio volume", "Independent volume for salahdesk reminder audio.", 220.0);
+                let v_lbl = format!("{}%", state.settings.adhan_volume);
+                self.draw_slider(state, r4.right() - 210.0, r4.y + row_h * 0.5, 140.0, state.settings.adhan_volume, 10, 100, &v_lbl, ControlAction::DragAdhanVolume);
                 self.draw_toggle_row(state, c1.x, y + row_h * 5.0, col_w, row_h, "not-quiet", "Quiet hours", "Silence audio alerts during overnight Do Not Disturb hours.", state.settings.quiet_hours_enabled, ControlAction::ToggleQuietHours);
                 y += c1.h + 22.0;
 
@@ -1212,7 +1761,7 @@ impl Renderer {
                 y += 26.0;
                 let alert_rh = 44.0;
                 let c2 = RectF::new(col_x, y, col_w, alert_rh * 6.0);
-                self.draw_card_frame(state, c2, 6, alert_rh);
+                self.draw_card_uniform(state, c2, 6, alert_rh);
                 let flags = [
                     state.settings.alerts.fajr,
                     state.settings.alerts.sunrise,
@@ -1229,27 +1778,27 @@ impl Renderer {
                 y += c2.h + 36.0;
             }
             PageId::Advanced => {
-                self.draw_section_heading(col_x, y, col_w, "Rendering & Integration");
+                self.draw_section_heading(col_x, y, col_w, "Performance & Memory");
                 y += 26.0;
-                let c1 = RectF::new(col_x, y, col_w, row_h * 3.0);
-                self.draw_card_frame(state, c1, 3, row_h);
+                let c1 = RectF::new(col_x, y, col_w, row_h * 4.0);
+                self.draw_card_uniform(state, c1, 4, row_h);
                 self.draw_toggle_row(state, c1.x, y, col_w, row_h, "adv-hw", "Hardware acceleration", "Prefer GPU-accelerated Direct2D rendering and crisp DirectWrite text.", state.settings.hardware_acceleration, ControlAction::ToggleHwAccel);
                 self.draw_toggle_row(state, c1.x, y + row_h, col_w, row_h, "adv-dwm", "DWM rounded window frame", "Use native Windows 11 rounded corners via DwmSetWindowAttribute.", state.settings.dwm_rounded_corners, ControlAction::ToggleDwmCorners);
-                let r2 = RectF::new(c1.x, y + row_h * 2.0, col_w, row_h);
-                self.draw_row_labels(state, r2, "adv-ref", "Schedule refresh interval", "Synchronization interval for background prayer countdowns.", 220.0);
-                self.draw_slider(state, r2.right() - 210.0, r2.y + row_h * 0.5, 140.0, state.settings.refresh_interval_seconds, 10, 120, "s", ControlAction::DragRefreshInterval);
+                self.draw_toggle_row(state, c1.x, y + row_h * 2.0, col_w, row_h, "adv-trim", "Auto-trim idle working set", "Call EmptyWorkingSet on idle ticks to keep idle RAM under 1 MB.", state.settings.trim_memory_idle, ControlAction::ToggleTrimMemory);
+                let r3 = RectF::new(c1.x, y + row_h * 3.0, col_w, row_h);
+                self.draw_row_labels(state, r3, "adv-trimnow", "Trim memory now", "Release unused working set pages immediately.", 150.0);
+                self.draw_button(state, RectF::new(r3.right() - 140.0, r3.y + row_h * 0.5 - 14.0, 124.0, 28.0), "Trim RAM now", false, ControlAction::TrimMemoryNow);
                 y += c1.h + 22.0;
 
                 self.draw_section_heading(col_x, y, col_w, "Storage & Data");
                 y += 26.0;
-                let c2 = RectF::new(col_x, y, col_w, row_h * 4.0);
-                self.draw_card_frame(state, c2, 4, row_h);
-                self.draw_toggle_row(state, c2.x, y, col_w, row_h, "adv-port", "Portable configuration mode", "Save salahdesk-settings.json beside the executable.", state.settings.portable_config_mode, ControlAction::TogglePortableConfig);
-                self.draw_toggle_row(state, c2.x, y + row_h, col_w, row_h, "adv-wake", "Prevent sleep before adhan", "Briefly keep system awake ahead of an enabled prayer alert.", state.settings.keep_awake_for_adhan, ControlAction::ToggleKeepAwake);
-                self.draw_toggle_row(state, c2.x, y + row_h * 2.0, col_w, row_h, "adv-log", "Write diagnostic logs", "Log schedule recalculations locally for troubleshooting.", state.settings.diagnostic_logging, ControlAction::ToggleLogging);
-                let r3 = RectF::new(c2.x, y + row_h * 3.0, col_w, row_h);
-                self.draw_row_labels(state, r3, "adv-reset", "Restore factory defaults", "Reset all saved settings back to initial defaults.", 150.0);
-                self.draw_button(state, RectF::new(r3.right() - 140.0, r3.y + row_h * 0.5 - 14.0, 124.0, 28.0), "Restore defaults", true, ControlAction::ResetDefaults);
+                let c2 = RectF::new(col_x, y, col_w, row_h * 3.0);
+                self.draw_card_uniform(state, c2, 3, row_h);
+                self.draw_toggle_row(state, c2.x, y, col_w, row_h, "adv-port", "Portable configuration mode", "Save salahdesk.json beside salahdesk.exe instead of AppData.", state.settings.portable_config_mode, ControlAction::TogglePortableConfig);
+                self.draw_toggle_row(state, c2.x, y + row_h, col_w, row_h, "adv-log", "Write diagnostic logs", "Log schedule recalculations locally for troubleshooting.", state.settings.diagnostic_logging, ControlAction::ToggleLogging);
+                let s2 = RectF::new(c2.x, y + row_h * 2.0, col_w, row_h);
+                self.draw_row_labels(state, s2, "adv-reset", "Restore factory defaults", "Reset all saved settings back to initial defaults.", 150.0);
+                self.draw_button(state, RectF::new(s2.right() - 140.0, s2.y + row_h * 0.5 - 14.0, 124.0, 28.0), "Restore defaults", true, ControlAction::ResetDefaults);
                 y += c2.h + 36.0;
             }
         }
@@ -1262,9 +1811,8 @@ impl Renderer {
 
         self.rt.PopAxisAlignedClip();
 
-        // 4. Transient toast notification
         if let Some((msg, _)) = &state.toast {
-            let tw = (msg.len() as f32 * 6.8 + 36.0).clamp(180.0, 420.0);
+            let tw = (msg.len() as f32 * 6.8 + 36.0).clamp(180.0, 440.0);
             let tr = RectF::new((width - tw) * 0.5, height - 52.0, tw, 32.0);
             self.fill_round(tr, state.settings.control_radius(), rgba(44, 44, 50, 0.96));
             self.stroke_round(tr, state.settings.control_radius(), 1.0, rgba(255, 255, 255, 0.14));
@@ -1274,7 +1822,14 @@ impl Renderer {
         self.rt.EndDraw(None, None)
     }
 
-    pub unsafe fn render_widget_window(&self, settings: &Settings, width: f32, height: f32) -> Result<()> {
+    pub unsafe fn render_widget_window(
+        &mut self,
+        settings: &Settings,
+        width: f32,
+        height: f32,
+    ) -> Result<()> {
+        self.sync_widget_formats(settings);
+
         let st = GetLocalTime();
         let schedule = calculate_schedule(
             settings,
@@ -1287,168 +1842,353 @@ impl Renderer {
         );
 
         let [ar, ag, ab] = settings.accent_rgb;
-        let is_ticker = settings.display_mode == DisplayMode::Ticker;
+        let [br, bg_g, bb] = settings.widget_bg_rgb;
+        let [sr, sg, sb] = settings.widget_border_rgb;
+        let bg_color = rgba(br, bg_g, bb, 1.0);
+        let pad = settings.widget_padding.clamp(6, 28) as f32;
+        let gap = settings.widget_item_spacing.clamp(0, 14) as f32;
+        let radius = settings.widget_corner_radius.clamp(0, 24) as f32;
+        let scale = (settings.widget_text_scale as f32 / 100.0).clamp(0.75, 1.40);
+        let tracking = settings.widget_letter_spacing as f32 / 10.0;
 
         self.rt.BeginDraw();
-        let bg = if settings.display_mode == DisplayMode::Pinned {
-            rgba(22, 24, 28, 1.0)
-        } else {
-            rgba(24, 28, 35, 1.0)
-        };
-        self.rt.Clear(Some(&bg));
+        self.rt.Clear(Some(&bg_color));
 
-        let border_r = settings.card_radius();
-        let wr = RectF::new(0.5, 0.5, (width - 1.0).max(1.0), (height - 1.0).max(1.0));
-        self.stroke_round(wr, border_r, 1.0, rgba(255, 255, 255, 0.10));
+        // Optional outer border / stroke
+        if settings.widget_border_enabled && settings.widget_border_thickness > 0 {
+            let bw = settings.widget_border_thickness.clamp(0, 4) as f32;
+            let inset = bw * 0.5;
+            self.stroke_round(
+                RectF::new(inset, inset, (width - bw).max(1.0), (height - bw).max(1.0)),
+                (radius - inset).max(0.0),
+                bw,
+                rgba(sr, sg, sb, 0.24),
+            );
+        }
 
-        let next_name = PRAYER_NAMES[schedule.next_index];
-        let next_time = format_minutes(schedule.minutes[schedule.next_index], settings.clock_format);
+        let next_idx = schedule.next_index;
+        let next_name = PRAYER_NAMES[next_idx];
+        let next_time = format_minutes(schedule.minutes[next_idx], settings.clock_format);
         let cd = format_countdown(schedule.countdown_seconds, settings.show_seconds);
 
-        if is_ticker {
-            self.brush.SetColor(&rgba(ar, ag, ab, 1.0));
-            self.rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: 18.0, y: height * 0.5 },
-                    radiusX: 4.0,
-                    radiusY: 4.0,
-                },
-                &self.brush,
-            );
-            self.draw_text(
-                next_name,
-                RectF::new(30.0, 0.0, 100.0, height),
-                &self.fmt_body,
-                rgba(255, 255, 255, 1.0),
-            );
-            self.draw_text(
-                &next_time,
-                RectF::new(104.0, 0.0, 96.0, height),
-                &self.fmt_body,
-                rgba(ar, ag, ab, 1.0),
-            );
-            self.draw_text(
-                &format!("in {}", cd),
-                RectF::new(width - 108.0, 0.0, 94.0, height),
-                &self.fmt_small_right,
-                rgba(182, 188, 200, 1.0),
-            );
-            return self.rt.EndDraw(None, None);
-        }
-
-        // Header: city + subtle right-click hint
-        self.draw_text(
-            &settings.city_name,
-            RectF::new(16.0, 10.0, width - 86.0, 20.0),
-            &self.fmt_small,
-            rgba(176, 182, 194, 1.0),
-        );
-        self.draw_text(
-            "\u{22EE}",
-            RectF::new(width - 34.0, 8.0, 22.0, 22.0),
-            &self.fmt_body_center,
-            rgba(128, 134, 146, 0.9),
-        );
-        self.draw_line(1.0, 36.0, width - 1.0, 36.0, 1.0, rgba(255, 255, 255, 0.07));
-
-        // Next prayer hero
-        self.draw_text(
-            "Next prayer",
-            RectF::new(16.0, 44.0, 120.0, 16.0),
-            &self.fmt_small,
-            rgba(148, 155, 168, 1.0),
-        );
-        self.draw_text(
-            next_name,
-            RectF::new(16.0, 60.0, 140.0, 26.0),
-            &self.fmt_widget_hero,
-            rgba(255, 255, 255, 1.0),
-        );
-        self.draw_text(
-            &cd,
-            RectF::new(width - 112.0, 64.0, 96.0, 20.0),
-            &self.fmt_body_right,
-            rgba(ar, ag, ab, 1.0),
-        );
-
-        // Progress bar
-        let bar = RectF::new(16.0, 95.0, (width - 32.0).max(1.0), 3.0);
-        self.fill_round(bar, 1.5, rgba(255, 255, 255, 0.10));
-        self.fill_round(
-            RectF::new(bar.x, bar.y, bar.w * schedule.progress, 3.0),
-            1.5,
-            rgba(ar, ag, ab, 1.0),
-        );
-
-        // Prayer schedule rows
-        let rows_count = if settings.show_sunrise_on_widget { 6.0 } else { 5.0 };
-        let avail_h = (height - 116.0).max(rows_count * 24.0);
-        let row_h = (avail_h / rows_count).clamp(24.0, 32.0);
-        let mut ry = 108.0;
-        for i in 0..6 {
-            if i == 1 && !settings.show_sunrise_on_widget {
-                continue;
-            }
-            let is_next = i == schedule.next_index;
-            if is_next {
-                self.fill_round(
-                    RectF::new(8.0, ry, width - 16.0, row_h - 2.0),
-                    6.0,
-                    rgba(ar, ag, ab, 0.22),
+        match settings.widget_layout {
+            WidgetLayout::Compact => {
+                let cy = height * 0.5;
+                let mut x = pad;
+                if settings.show_prayer_icons {
+                    self.draw_prayer_icon(
+                        next_idx,
+                        x + 8.0 * scale,
+                        cy,
+                        15.0 * scale,
+                        bg_color,
+                        rgba(ar, ag, ab, 1.0),
+                    );
+                    x += 22.0 * scale;
+                } else {
+                    self.brush.SetColor(&rgba(ar, ag, ab, 1.0));
+                    self.rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: x + 4.0, y: cy },
+                            radiusX: 4.0,
+                            radiusY: 4.0,
+                        },
+                        &self.brush,
+                    );
+                    x += 14.0;
+                }
+                if settings.show_prayer_names {
+                    let lbl = if settings.show_arabic_names {
+                        format!("{} {}", next_name, PRAYER_ARABIC[next_idx])
+                    } else {
+                        next_name.to_string()
+                    };
+                    self.draw_text_tracked(
+                        &lbl,
+                        RectF::new(x, 0.0, 110.0 * scale, height),
+                        &self.fmt_w_body,
+                        rgba(255, 255, 255, 1.0),
+                        tracking,
+                    );
+                    x += if settings.show_arabic_names { 104.0 * scale } else { 68.0 * scale };
+                }
+                self.draw_text_tracked(
+                    &next_time,
+                    RectF::new(x, 0.0, 82.0 * scale, height),
+                    &self.fmt_w_body,
+                    rgba(ar, ag, ab, 1.0),
+                    tracking,
                 );
+                if settings.show_countdown {
+                    self.draw_text_tracked(
+                        &format!("in {}", cd),
+                        RectF::new(width - pad - 96.0 * scale, 0.0, 96.0 * scale, height),
+                        &self.fmt_w_small_right,
+                        rgba(182, 188, 200, 1.0),
+                        tracking,
+                    );
+                }
+                return self.rt.EndDraw(None, None);
             }
-            let label = if settings.show_arabic_names {
-                format!("{}  {}", PRAYER_NAMES[i], PRAYER_ARABIC[i])
-            } else {
-                PRAYER_NAMES[i].to_string()
-            };
-            self.draw_text(
-                &label,
-                RectF::new(16.0, ry, width - 102.0, row_h - 2.0),
-                &self.fmt_small,
-                if is_next {
-                    rgba(255, 255, 255, 1.0)
-                } else {
-                    rgba(206, 210, 218, 1.0)
-                },
-            );
-            let tstr = format_minutes(schedule.minutes[i], settings.clock_format);
-            self.draw_text(
-                &tstr,
-                RectF::new(width - 90.0, ry, 74.0, row_h - 2.0),
-                &self.fmt_small_right,
-                if is_next {
-                    rgba(255, 255, 255, 1.0)
-                } else {
-                    rgba(160, 166, 178, 1.0)
-                },
-            );
-            ry += row_h;
+            WidgetLayout::Horizontal => {
+                let mut cur_x = pad;
+                if settings.show_city_header || settings.show_countdown {
+                    let block_w = 114.0 * scale;
+                    if settings.show_city_header {
+                        self.draw_text_tracked(
+                            &settings.city_name,
+                            RectF::new(cur_x, pad, block_w, 18.0 * scale),
+                            &self.fmt_w_city,
+                            rgba(176, 182, 194, 1.0),
+                            tracking,
+                        );
+                    }
+                    if settings.show_countdown {
+                        self.draw_text_tracked(
+                            &format!("Next: {}", cd),
+                            RectF::new(cur_x, pad + 20.0 * scale, block_w, 20.0 * scale),
+                            &self.fmt_w_body,
+                            rgba(ar, ag, ab, 1.0),
+                            tracking,
+                        );
+                        let bar = RectF::new(cur_x, height - pad - 3.0, block_w, 3.0);
+                        self.fill_round(bar, 1.5, rgba(255, 255, 255, 0.12));
+                        self.fill_round(
+                            RectF::new(bar.x, bar.y, bar.w * schedule.progress, 3.0),
+                            1.5,
+                            rgba(ar, ag, ab, 1.0),
+                        );
+                    }
+                    cur_x += block_w + 12.0;
+                    self.draw_line(
+                        cur_x - 6.0,
+                        pad,
+                        cur_x - 6.0,
+                        height - pad,
+                        1.0,
+                        rgba(255, 255, 255, 0.08),
+                    );
+                }
+
+                let rows_count = if settings.show_sunrise_on_widget { 6 } else { 5 };
+                let avail_w = (width - cur_x - pad - gap * (rows_count as f32 - 1.0)).max(120.0);
+                let cell_w = avail_w / rows_count as f32;
+                let cell_h = (height - pad * 2.0).max(32.0);
+                for i in 0..6 {
+                    if i == 1 && !settings.show_sunrise_on_widget {
+                        continue;
+                    }
+                    let is_next = i == next_idx;
+                    let cell_r = RectF::new(cur_x, pad, cell_w, cell_h);
+                    let cell_bg = if is_next {
+                        rgba(
+                            (br as f32 * 0.78 + ar as f32 * 0.22) as u8,
+                            (bg_g as f32 * 0.78 + ag as f32 * 0.22) as u8,
+                            (bb as f32 * 0.78 + ab as f32 * 0.22) as u8,
+                            1.0,
+                        )
+                    } else {
+                        bg_color
+                    };
+                    if is_next {
+                        self.fill_round(cell_r, (radius * 0.55).clamp(4.0, 10.0), rgba(ar, ag, ab, 0.22));
+                    }
+                    let top_y = cell_r.y + 4.0 * scale;
+                    if settings.show_prayer_icons {
+                        self.draw_prayer_icon(
+                            i,
+                            cell_r.x + cell_r.w * 0.5,
+                            top_y + 7.0 * scale,
+                            13.0 * scale,
+                            cell_bg,
+                            if is_next {
+                                rgba(ar, ag, ab, 1.0)
+                            } else {
+                                rgba(168, 174, 188, 1.0)
+                            },
+                        );
+                    }
+                    if settings.show_prayer_names {
+                        let lbl = if settings.show_arabic_names {
+                            format!("{} {}", PRAYER_NAMES[i], PRAYER_ARABIC[i])
+                        } else {
+                            PRAYER_NAMES[i].to_string()
+                        };
+                        let name_y = if settings.show_prayer_icons {
+                            cell_r.y + cell_h * 0.36
+                        } else {
+                            cell_r.y + cell_h * 0.14
+                        };
+                        self.draw_text_tracked(
+                            &lbl,
+                            RectF::new(cell_r.x + 2.0, name_y, cell_w - 4.0, 16.0 * scale),
+                            &self.fmt_w_small_center,
+                            if is_next {
+                                rgba(255, 255, 255, 1.0)
+                            } else {
+                                rgba(190, 196, 208, 1.0)
+                            },
+                            tracking,
+                        );
+                    }
+                    let tstr = format_minutes(schedule.minutes[i], settings.clock_format);
+                    self.draw_text_tracked(
+                        &tstr,
+                        RectF::new(cell_r.x + 2.0, cell_r.bottom() - 18.0 * scale, cell_w - 4.0, 16.0 * scale),
+                        &self.fmt_w_small_center,
+                        if is_next {
+                            rgba(ar, ag, ab, 1.0)
+                        } else {
+                            rgba(160, 166, 178, 1.0)
+                        },
+                        tracking,
+                    );
+                    cur_x += cell_w + gap;
+                }
+                return self.rt.EndDraw(None, None);
+            }
+            WidgetLayout::Vertical => {
+                let mut cur_y = pad;
+                let inner_w = (width - pad * 2.0).max(80.0);
+
+                if settings.show_city_header {
+                    self.draw_text_tracked(
+                        &settings.city_name,
+                        RectF::new(pad, cur_y, inner_w - 22.0, 18.0 * scale),
+                        &self.fmt_w_city,
+                        rgba(176, 182, 194, 1.0),
+                        tracking,
+                    );
+                    self.draw_text(
+                        "\u{22EE}",
+                        RectF::new(width - pad - 18.0, cur_y - 2.0, 18.0, 20.0 * scale),
+                        &self.fmt_w_body_center,
+                        rgba(128, 134, 146, 0.9),
+                    );
+                    cur_y += 22.0 * scale;
+                    self.draw_line(
+                        pad,
+                        cur_y,
+                        width - pad,
+                        cur_y,
+                        1.0,
+                        rgba(255, 255, 255, 0.08),
+                    );
+                    cur_y += 6.0 * scale;
+                }
+
+                if settings.show_countdown {
+                    self.draw_text_tracked(
+                        "Next prayer",
+                        RectF::new(pad, cur_y, inner_w * 0.6, 14.0 * scale),
+                        &self.fmt_w_small,
+                        rgba(148, 155, 168, 1.0),
+                        tracking,
+                    );
+                    cur_y += 14.0 * scale;
+                    self.draw_text_tracked(
+                        next_name,
+                        RectF::new(pad, cur_y, inner_w * 0.6, 26.0 * scale),
+                        &self.fmt_w_hero,
+                        rgba(255, 255, 255, 1.0),
+                        tracking,
+                    );
+                    self.draw_text_tracked(
+                        &cd,
+                        RectF::new(width - pad - 102.0 * scale, cur_y + 4.0 * scale, 102.0 * scale, 20.0 * scale),
+                        &self.fmt_w_body_right,
+                        rgba(ar, ag, ab, 1.0),
+                        tracking,
+                    );
+                    cur_y += 30.0 * scale;
+                    let bar = RectF::new(pad, cur_y, inner_w, 3.0);
+                    self.fill_round(bar, 1.5, rgba(255, 255, 255, 0.10));
+                    self.fill_round(
+                        RectF::new(bar.x, bar.y, bar.w * schedule.progress, 3.0),
+                        1.5,
+                        rgba(ar, ag, ab, 1.0),
+                    );
+                    cur_y += 10.0 * scale;
+                }
+
+                let rows_count = if settings.show_sunrise_on_widget { 6.0 } else { 5.0 };
+                let avail_h = (height - cur_y - pad - gap * (rows_count - 1.0)).max(rows_count * 18.0);
+                let row_h = (avail_h / rows_count).clamp(18.0, 34.0 * scale);
+                let highlight_r = (radius * 0.55).clamp(3.0, 8.0);
+
+                for i in 0..6 {
+                    if i == 1 && !settings.show_sunrise_on_widget {
+                        continue;
+                    }
+                    let is_next = i == next_idx;
+                    let rr = RectF::new(pad - 4.0, cur_y, inner_w + 8.0, row_h);
+                    if is_next {
+                        self.fill_round(rr, highlight_r, rgba(ar, ag, ab, 0.22));
+                    }
+
+                    let mut tx = pad + 4.0;
+                    if settings.show_prayer_icons {
+                        let row_bg = if is_next {
+                            rgba(
+                                (br as f32 * 0.78 + ar as f32 * 0.22) as u8,
+                                (bg_g as f32 * 0.78 + ag as f32 * 0.22) as u8,
+                                (bb as f32 * 0.78 + ab as f32 * 0.22) as u8,
+                                1.0,
+                            )
+                        } else {
+                            bg_color
+                        };
+                        self.draw_prayer_icon(
+                            i,
+                            tx + 6.0 * scale,
+                            cur_y + row_h * 0.5,
+                            13.0 * scale,
+                            row_bg,
+                            if is_next {
+                                rgba(ar, ag, ab, 1.0)
+                            } else {
+                                rgba(168, 174, 188, 1.0)
+                            },
+                        );
+                        tx += 20.0 * scale;
+                    }
+
+                    if settings.show_prayer_names {
+                        let label = if settings.show_arabic_names {
+                            format!("{}  {}", PRAYER_NAMES[i], PRAYER_ARABIC[i])
+                        } else {
+                            PRAYER_NAMES[i].to_string()
+                        };
+                        self.draw_text_tracked(
+                            &label,
+                            RectF::new(tx, cur_y, (width - pad - tx - 72.0 * scale).max(40.0), row_h),
+                            &self.fmt_w_small,
+                            if is_next {
+                                rgba(255, 255, 255, 1.0)
+                            } else {
+                                rgba(206, 210, 218, 1.0)
+                            },
+                            tracking,
+                        );
+                    }
+
+                    let tstr = format_minutes(schedule.minutes[i], settings.clock_format);
+                    self.draw_text_tracked(
+                        &tstr,
+                        RectF::new(width - pad - 82.0 * scale, cur_y, 78.0 * scale, row_h),
+                        &self.fmt_w_small_right,
+                        if is_next {
+                            rgba(255, 255, 255, 1.0)
+                        } else {
+                            rgba(160, 166, 178, 1.0)
+                        },
+                        tracking,
+                    );
+                    cur_y += row_h + gap;
+                }
+
+                self.rt.EndDraw(None, None)
+            }
         }
-
-        self.rt.EndDraw(None, None)
-    }
-
-    unsafe fn draw_toggle_row(
-        &self,
-        state: &mut AppState,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        id: &'static str,
-        title: &str,
-        desc: &str,
-        checked: bool,
-        action: ControlAction,
-    ) {
-        let rr = RectF::new(x, y, w, h);
-        self.draw_row_labels(state, rr, id, title, desc, 64.0);
-        self.draw_toggle(
-            state,
-            RectF::new(rr.right() - 54.0, rr.y + h * 0.5 - 10.0, 38.0, 20.0),
-            checked,
-            action,
-        );
     }
 }

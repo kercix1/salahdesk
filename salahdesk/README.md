@@ -1,6 +1,6 @@
-# SalahDesk Settings — Native Windows Build (Rust + Win32 + Direct2D + DirectWrite + DWM)
+# salahdesk — Native Windows Desktop Prayer Widget
 
-This folder (`salahdesk/`) is a self-contained native Windows Rust crate.
+`salahdesk` is a native, lightweight Windows binary built with Rust, raw Win32 APIs, Direct2D, DirectWrite, and DWM (no Electron, WebView2, Tauri, or WPF).
 
 ## Build & Run on Windows
 
@@ -11,21 +11,26 @@ Requirements:
 ```powershell
 cd salahdesk
 cargo build --release
-.\target\release\salahdesk-settings.exe
+.\target\release\salahdesk.exe
 ```
 
-## Layout & Files
+Pass `--settings` to open the Settings window immediately on launch. Otherwise, only the desktop widget and system tray icon start; right-click either one and choose **Settings...** to open customization.
 
-- `Cargo.toml` — Crate manifest using `windows = "0.58.0"` (Direct2D, DirectWrite, DWM, Win32, HiDPI) and `serde` / `serde_json`
-- `src/main.rs` — Win32 window host, DWM dark mode / rounded corners / Mica & Acrylic backdrop, borderless custom caption bar, DPI scaling, mouse/wheel/keyboard input
-- `src/renderer.rs` — Direct2D & DirectWrite custom renderer for sidebar, search, colorful square nav icons, active blue row, 665px left-aligned settings cards, custom controls, Qibla compass, and floating prayer widget preview
-- `src/settings.rs` — Persistent JSON configuration saved to `%APPDATA%\SalahDesk\settings.json` (or beside the `.exe` in portable mode)
-- `src/prayer.rs` — Pure Rust astronomical prayer time calculator and Qibla bearing math
-- `src/ui.rs` — Hit-testing actions, geometry helpers, and live settings search index
+## Key Behavior
 
-## Keyboard Shortcuts
+- **Strict `salahdesk` branding & custom icon**: Embedded crescent-and-arch icon (`assets/salahdesk.ico`) compiled into `salahdesk.exe` via `build.rs` and used for the executable, system tray, taskbar, and windows.
+- **Win+D persistence (never Always-on-Top)**: Owned by the Windows desktop layer (`Progman` via `GWLP_HWNDPARENT`) and pushed to `HWND_BOTTOM` so normal windows cover it cleanly while `Win+D` keeps it visible.
+- **Zero-overhead Settings teardown**: Settings is created lazily only when opened. Closing it (`X`, `WM_CLOSE`, or `Escape`) destroys the window and drops its Direct2D/DirectWrite resources immediately, then trims the process working set (`K32EmptyWorkingSet` + `SetProcessWorkingSetSize`).
+- **Extensive customization**: Full custom accent color picker (presets, visual hue spectrum bar, live HEX input), background and border colors with HEX inputs, opacity (`20%–100%`), border thickness, optional blur/acrylic backdrop, font family/size/weight/letter-spacing, `Vertical`/`Horizontal`/`Compact` layouts, padding, corner radius, item spacing, content toggles, geometric prayer icons, free dragging with optional snap-to-grid/edges, and lock position.
+- **Persistence**: Settings are saved to `%APPDATA%\salahdesk\settings.json` (or `salahdesk.json` next to `salahdesk.exe` when portable mode is enabled).
 
-- `Ctrl+K` — Focus settings search
-- `Alt+Left` / `Alt+Right` — Back / forward page history
-- `Arrow Up` / `Arrow Down` — Navigate sidebar pages
-- `Escape` — Clear search
+## Project Structure
+
+- `Cargo.toml` — Native Win32/Direct2D crate manifest (`windows = "0.58.0"`, `serde`, `serde_json`, `winresource`)
+- `build.rs` — Embeds `assets/salahdesk.ico` and Windows version metadata (`salahdesk`)
+- `assets/salahdesk.ico` — Multi-resolution crescent moon & prayer arch icon (16–256px)
+- `src/main.rs` — Win32 host, tray menu, Win+D desktop layer ownership, lazy Settings lifecycle, working set trimming, and live input handling
+- `src/renderer.rs` — Direct2D & DirectWrite renderer for both the customizable widget (`Vertical`, `Horizontal`, `Compact`) and single-titlebar Settings window
+- `src/settings.rs` — Settings schema, color conversion helpers (HEX/HSV), presets, and JSON persistence
+- `src/prayer.rs` — Astronomical prayer time calculation and Qibla bearing math
+- `src/ui.rs` — UI hit-testing regions, text field IDs, actions, and search index
