@@ -324,6 +324,7 @@ pub struct Settings {
     pub screen_corner: ScreenCorner,
     pub target_monitor: TargetMonitor,
     pub edge_margin_px: i32,
+    pub widget_pos: Option<[i32; 2]>,
 
     // Notifications
     pub notifications_enabled: bool,
@@ -389,6 +390,7 @@ impl Default for Settings {
             screen_corner: ScreenCorner::BottomRight,
             target_monitor: TargetMonitor::Primary,
             edge_margin_px: 24,
+            widget_pos: None,
 
             notifications_enabled: true,
             lead_time_minutes: 10,
@@ -522,6 +524,16 @@ impl Settings {
             CornerStyle::Rounded => 6.0,
             CornerStyle::Compact => 4.0,
             CornerStyle::Sharp => 2.0,
+        }
+    }
+
+    pub fn widget_logical_size(&self) -> (f32, f32) {
+        let scale = (self.widget_text_scale as f32 / 100.0).clamp(0.85, 1.25);
+        if self.display_mode == DisplayMode::Ticker {
+            (316.0 * scale, 42.0 * scale)
+        } else {
+            let rows = if self.show_sunrise_on_widget { 6.0 } else { 5.0 };
+            (268.0 * scale, (118.0 + rows * 28.0) * scale)
         }
     }
 }

@@ -1,6 +1,6 @@
 use crate::prayer::{
     bearing_to_cardinal, calculate_qibla_bearing, calculate_schedule, format_countdown,
-    format_minutes, Schedule, PRAYER_ARABIC, PRAYER_NAMES,
+    format_minutes, PRAYER_ARABIC, PRAYER_NAMES,
 };
 use crate::settings::{
     AsrMethod, BackdropMaterial, ClockFormat, CornerStyle, DensityMode, DisplayMode, PageId,
@@ -1153,7 +1153,7 @@ impl Renderer {
                 y += 26.0;
                 let c1 = RectF::new(col_x, y, col_w, row_h * 5.0);
                 self.draw_card_frame(state, c1, 5, row_h);
-                self.draw_toggle_row(state, c1.x, y, col_w, row_h, "dm-prev", "Show desktop widget preview", "Render the live prayer widget in the open space on the right.", state.settings.show_widget_preview, ControlAction::ToggleWidgetPreview);
+                self.draw_toggle_row(state, c1.x, y, col_w, row_h, "dm-prev", "Show desktop widget", "Display the floating SalahDesk prayer widget on your desktop.", state.settings.show_widget_preview, ControlAction::ToggleWidgetPreview);
                 let r1 = RectF::new(c1.x, y + row_h, col_w, row_h);
                 self.draw_row_labels(state, r1, "dm-mode", "Display mode", "Choose how the widget integrates with the desktop.", 290.0);
                 self.draw_segmented(state, r1.right() - 16.0, r1.y + row_h * 0.5, &[
@@ -1262,21 +1262,168 @@ impl Renderer {
 
         self.rt.PopAxisAlignedClip();
 
-        // 4. Optional Prayer Widget Preview parked inside the empty right-hand zone
-        if state.settings.show_widget_preview
-            && state.settings.display_mode != DisplayMode::TrayOnly
-            && content_area.w >= 1020.0
-        {
-            self.draw_widget_preview(state, content_area, &schedule);
-        }
-
-        // 5. Transient toast notification
+        // 4. Transient toast notification
         if let Some((msg, _)) = &state.toast {
             let tw = (msg.len() as f32 * 6.8 + 36.0).clamp(180.0, 420.0);
             let tr = RectF::new((width - tw) * 0.5, height - 52.0, tw, 32.0);
             self.fill_round(tr, state.settings.control_radius(), rgba(44, 44, 50, 0.96));
             self.stroke_round(tr, state.settings.control_radius(), 1.0, rgba(255, 255, 255, 0.14));
             self.draw_text(msg, tr, &self.fmt_small_center, rgba(246, 246, 248, 1.0));
+        }
+
+        self.rt.EndDraw(None, None)
+    }
+
+    pub unsafe fn render_widget_window(&self, settings: &Settings, width: f32, height: f32) -> Result<()> {
+        let st = GetLocalTime();
+        let schedule = calculate_schedule(
+            settings,
+            st.wYear as i32,
+            st.wMonth as i32,
+            st.wDay as i32,
+            st.wHour as i32,
+            st.wMinute as i32,
+            st.wSecond as i32,
+        );
+
+        let [ar, ag, ab] = settings.accent_rgb;
+        let is_ticker = settings.display_mode == DisplayMode::Ticker;
+
+        self.rt.BeginDraw();
+        let bg = if settings.display_mode == DisplayMode::Pinned {
+            rgba(22, 24, 28, 1.0)
+        } else {
+            rgba(24, 28, 35, 1.0)
+        };
+        self.rt.Clear(Some(&bg));
+
+        let border_r = settings.card_radius();
+        let wr = RectF::new(0.5, 0.5, (width - 1.0).max(1.0), (height - 1.0).max(1.0));
+        self.stroke_round(wr, border_r, 1.0, rgba(255, 255, 255, 0.10));
+
+        let next_name = PRAYER_NAMES[schedule.next_index];
+        let next_time = format_minutes(schedule.minutes[schedule.next_index], settings.clock_format);
+        let cd = format_countdown(schedule.countdown_seconds, settings.show_seconds);
+
+        if is_ticker {
+            self.brush.SetColor(&rgba(ar, ag, ab, 1.0));
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: 18.0, y: height * 0.5 },
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                },
+                &self.brush,
+            );
+            self.draw_text(
+                next_name,
+                RectF::new(30.0, 0.0, 100.0, height),
+                &self.fmt_body,
+                rgba(255, 255, 255, 1.0),
+            );
+            self.draw_text(
+                &next_time,
+                RectF::new(104.0, 0.0, 96.0, height),
+                &self.fmt_body,
+                rgba(ar, ag, ab, 1.0),
+            );
+            self.draw_text(
+                &format!("in {}", cd),
+                RectF::new(width - 108.0, 0.0, 94.0, height),
+                &self.fmt_small_right,
+                rgba(182, 188, 200, 1.0),
+            );
+            return self.rt.EndDraw(None, None);
+        }
+
+        // Header: city + subtle right-click hint
+        self.draw_text(
+            &settings.city_name,
+            RectF::new(16.0, 10.0, width - 86.0, 20.0),
+            &self.fmt_small,
+            rgba(176, 182, 194, 1.0),
+        );
+        self.draw_text(
+            "\u{22EE}",
+            RectF::new(width - 34.0, 8.0, 22.0, 22.0),
+            &self.fmt_body_center,
+            rgba(128, 134, 146, 0.9),
+        );
+        self.draw_line(1.0, 36.0, width - 1.0, 36.0, 1.0, rgba(255, 255, 255, 0.07));
+
+        // Next prayer hero
+        self.draw_text(
+            "Next prayer",
+            RectF::new(16.0, 44.0, 120.0, 16.0),
+            &self.fmt_small,
+            rgba(148, 155, 168, 1.0),
+        );
+        self.draw_text(
+            next_name,
+            RectF::new(16.0, 60.0, 140.0, 26.0),
+            &self.fmt_widget_hero,
+            rgba(255, 255, 255, 1.0),
+        );
+        self.draw_text(
+            &cd,
+            RectF::new(width - 112.0, 64.0, 96.0, 20.0),
+            &self.fmt_body_right,
+            rgba(ar, ag, ab, 1.0),
+        );
+
+        // Progress bar
+        let bar = RectF::new(16.0, 95.0, (width - 32.0).max(1.0), 3.0);
+        self.fill_round(bar, 1.5, rgba(255, 255, 255, 0.10));
+        self.fill_round(
+            RectF::new(bar.x, bar.y, bar.w * schedule.progress, 3.0),
+            1.5,
+            rgba(ar, ag, ab, 1.0),
+        );
+
+        // Prayer schedule rows
+        let rows_count = if settings.show_sunrise_on_widget { 6.0 } else { 5.0 };
+        let avail_h = (height - 116.0).max(rows_count * 24.0);
+        let row_h = (avail_h / rows_count).clamp(24.0, 32.0);
+        let mut ry = 108.0;
+        for i in 0..6 {
+            if i == 1 && !settings.show_sunrise_on_widget {
+                continue;
+            }
+            let is_next = i == schedule.next_index;
+            if is_next {
+                self.fill_round(
+                    RectF::new(8.0, ry, width - 16.0, row_h - 2.0),
+                    6.0,
+                    rgba(ar, ag, ab, 0.22),
+                );
+            }
+            let label = if settings.show_arabic_names {
+                format!("{}  {}", PRAYER_NAMES[i], PRAYER_ARABIC[i])
+            } else {
+                PRAYER_NAMES[i].to_string()
+            };
+            self.draw_text(
+                &label,
+                RectF::new(16.0, ry, width - 102.0, row_h - 2.0),
+                &self.fmt_small,
+                if is_next {
+                    rgba(255, 255, 255, 1.0)
+                } else {
+                    rgba(206, 210, 218, 1.0)
+                },
+            );
+            let tstr = format_minutes(schedule.minutes[i], settings.clock_format);
+            self.draw_text(
+                &tstr,
+                RectF::new(width - 90.0, ry, 74.0, row_h - 2.0),
+                &self.fmt_small_right,
+                if is_next {
+                    rgba(255, 255, 255, 1.0)
+                } else {
+                    rgba(160, 166, 178, 1.0)
+                },
+            );
+            ry += row_h;
         }
 
         self.rt.EndDraw(None, None)
@@ -1303,103 +1450,5 @@ impl Renderer {
             checked,
             action,
         );
-    }
-
-    unsafe fn draw_widget_preview(&self, state: &AppState, area: RectF, schedule: &Schedule) {
-        let [ar, ag, ab] = state.settings.accent_rgb;
-        let alpha = (state.settings.widget_opacity as f32 / 100.0).clamp(0.45, 1.0);
-        let margin = state.settings.edge_margin_px as f32;
-
-        let zone_left = area.x + CONTENT_MAX_W + 72.0;
-        let zone_w = (area.right() - zone_left).max(0.0);
-        if zone_w < 268.0 {
-            return;
-        }
-
-        let is_ticker = state.settings.display_mode == DisplayMode::Ticker;
-        let w = if is_ticker { 290.0 } else { 252.0 };
-        let h = if is_ticker {
-            38.0
-        } else {
-            116.0 + if state.settings.show_sunrise_on_widget { 6.0 } else { 5.0 } * 26.0
-        };
-
-        let x = match state.settings.screen_corner {
-            crate::settings::ScreenCorner::TopLeft | crate::settings::ScreenCorner::BottomLeft => {
-                zone_left + margin
-            }
-            crate::settings::ScreenCorner::TopRight | crate::settings::ScreenCorner::BottomRight => {
-                area.right() - margin - w
-            }
-        };
-        let y = match state.settings.screen_corner {
-            crate::settings::ScreenCorner::TopLeft | crate::settings::ScreenCorner::TopRight => {
-                area.y + margin
-            }
-            crate::settings::ScreenCorner::BottomLeft | crate::settings::ScreenCorner::BottomRight => {
-                area.bottom() - margin - h
-            }
-        };
-
-        let wr = RectF::new(x, y, w, h);
-        self.fill_round(wr, 12.0, rgba(22, 26, 33, alpha));
-        self.stroke_round(wr, 12.0, 1.0, rgba(255, 255, 255, 0.12));
-
-        let next_name = PRAYER_NAMES[schedule.next_index];
-        let next_time = format_minutes(schedule.minutes[schedule.next_index], state.settings.clock_format);
-        let cd = format_countdown(schedule.countdown_seconds, state.settings.show_seconds);
-
-        if is_ticker {
-            self.draw_text(next_name, RectF::new(wr.x + 14.0, wr.y, 100.0, wr.h), &self.fmt_body, rgba(255, 255, 255, 1.0));
-            self.draw_text(&next_time, RectF::new(wr.x + 92.0, wr.y, 90.0, wr.h), &self.fmt_small, rgba(ar, ag, ab, 1.0));
-            self.draw_text(&format!("in {}", cd), RectF::new(wr.right() - 102.0, wr.y, 88.0, wr.h), &self.fmt_small_right, rgba(180, 184, 194, 1.0));
-            return;
-        }
-
-        self.draw_text(
-            &state.settings.city_name,
-            RectF::new(wr.x + 14.0, wr.y + 8.0, w - 28.0, 20.0),
-            &self.fmt_small,
-            rgba(170, 176, 188, 1.0),
-        );
-        self.draw_line(wr.x + 1.0, wr.y + 34.0, wr.right() - 1.0, wr.y + 34.0, 1.0, rgba(255, 255, 255, 0.06));
-        self.draw_text("Next prayer", RectF::new(wr.x + 14.0, wr.y + 42.0, 120.0, 16.0), &self.fmt_small, rgba(145, 152, 166, 1.0));
-        self.draw_text(next_name, RectF::new(wr.x + 14.0, wr.y + 58.0, 120.0, 26.0), &self.fmt_widget_hero, rgba(255, 255, 255, 1.0));
-        self.draw_text(&cd, RectF::new(wr.right() - 100.0, wr.y + 62.0, 86.0, 20.0), &self.fmt_body_right, rgba(ar, ag, ab, 1.0));
-
-        // Progress bar
-        let bar = RectF::new(wr.x + 14.0, wr.y + 92.0, w - 28.0, 3.0);
-        self.fill_round(bar, 1.5, rgba(255, 255, 255, 0.10));
-        self.fill_round(RectF::new(bar.x, bar.y, bar.w * schedule.progress, 3.0), 1.5, rgba(ar, ag, ab, 1.0));
-
-        let mut ry = wr.y + 104.0;
-        for i in 0..6 {
-            if i == 1 && !state.settings.show_sunrise_on_widget {
-                continue;
-            }
-            let is_next = i == schedule.next_index;
-            if is_next {
-                self.fill_round(RectF::new(wr.x + 8.0, ry, w - 16.0, 24.0), 6.0, rgba(ar, ag, ab, 0.20));
-            }
-            let label = if state.settings.show_arabic_names {
-                format!("{}  {}", PRAYER_NAMES[i], PRAYER_ARABIC[i])
-            } else {
-                PRAYER_NAMES[i].to_string()
-            };
-            self.draw_text(
-                &label,
-                RectF::new(wr.x + 16.0, ry, 142.0, 24.0),
-                &self.fmt_small,
-                if is_next { rgba(255, 255, 255, 1.0) } else { rgba(202, 206, 214, 1.0) },
-            );
-            let tstr = format_minutes(schedule.minutes[i], state.settings.clock_format);
-            self.draw_text(
-                &tstr,
-                RectF::new(wr.right() - 84.0, ry, 68.0, 24.0),
-                &self.fmt_small_right,
-                if is_next { rgba(255, 255, 255, 1.0) } else { rgba(158, 164, 176, 1.0) },
-            );
-            ry += 26.0;
-        }
     }
 }
