@@ -780,13 +780,14 @@ unsafe extern "system" fn settings_wnd_proc(
                             (h.rect.w - 12.0).max(1.0),
                             h.rect.h,
                         );
+                        let is_margin = matches!(h.action, ControlAction::DragEdgeMargin);
                         {
                             let mut st = data.ctx.state.borrow_mut();
                             st.apply_slider(&h.action, track, lx);
                             st.dragging_slider = Some((h.action, track));
                         }
                         SetCapture(hwnd);
-                        sync_widget_window(&data.ctx, matches!(h.action, ControlAction::DragEdgeMargin));
+                        sync_widget_window(&data.ctx, is_margin);
                     }
                     other => {
                         if !matches!(other, ControlAction::FocusSearch | ControlAction::ClearSearch) {
