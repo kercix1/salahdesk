@@ -1860,7 +1860,7 @@ impl Renderer {
 
             self.draw_line(0.0, height - 34.0, SIDEBAR_W, height - 34.0, 1.0, rgba(255, 255, 255, 0.05));
             self.draw_text("salahdesk", RectF::new(16.0, height - 34.0, 120.0, 34.0), &self.fmt_small, rgba(120, 120, 128, 1.0));
-            self.draw_text("v1.0.0", RectF::new(SIDEBAR_W - 76.0, height - 34.0, 60.0, 34.0), &self.fmt_small_right, rgba(120, 120, 128, 1.0));
+            self.draw_text("v1.1.0", RectF::new(SIDEBAR_W - 76.0, height - 34.0, 60.0, 34.0), &self.fmt_small_right, rgba(120, 120, 128, 1.0));
         }
 
         // 3. Content area
@@ -1932,7 +1932,7 @@ impl Renderer {
                 let c3 = RectF::new(col_x, y, col_w, row_h * 2.0);
                 self.draw_card_uniform(state, c3, 2, row_h);
                 let u0 = RectF::new(c3.x, y, col_w, row_h);
-                self.draw_row_labels(state, u0, "gen-ver", "salahdesk version 1.0.0", "Settings are saved locally in AppData\\salahdesk\\settings.json. Closing this window releases all UI memory.", 16.0);
+                self.draw_row_labels(state, u0, "gen-ver", "salahdesk version 1.1.0", "Settings are saved locally in AppData\\salahdesk\\settings.json. Closing this window releases all UI memory.", 16.0);
                 let u1 = RectF::new(c3.x, y + row_h, col_w, row_h);
                 self.draw_row_labels(state, u1, "gen-reset", "Reset preferences", "Restore all settings to their factory defaults.", 140.0);
                 self.draw_button(state, RectF::new(u1.right() - 128.0, u1.y + row_h * 0.5 - 14.0, 112.0, 28.0), "Reset defaults", true, ControlAction::ResetDefaults);
