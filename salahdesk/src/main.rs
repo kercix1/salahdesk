@@ -46,9 +46,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
 };
-use windows::Win32::System::Time::{
-    GetTimeZoneInformation, TIME_ZONE_ID_DAYLIGHT, TIME_ZONE_INFORMATION,
-};
+use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -145,6 +143,7 @@ unsafe fn trim_working_set() {
 }
 
 unsafe fn read_windows_tz() -> (i32, bool) {
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2; // Win32 timezoneapi.h
     let mut tzi = TIME_ZONE_INFORMATION::default();
     let res = GetTimeZoneInformation(&mut tzi);
     let is_dst = res == TIME_ZONE_ID_DAYLIGHT;
