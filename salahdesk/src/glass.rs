@@ -161,8 +161,6 @@ pub unsafe fn build_scene_key(
     })
 }
 
-/// Computes the mapping from monitor-local pixel coordinates to source wallpaper pixel coordinates.
-/// Returns (dest_offset_x, dest_offset_y, draw_w, draw_h, tile_mode).
 fn wallpaper_transform(
     mon_w: f32,
     mon_h: f32,
@@ -259,7 +257,6 @@ unsafe fn load_cropped_wallpaper(
         let work_w = (out_w as i32 + margin * 2).max(1) as usize;
         let work_h = (out_h as i32 + margin * 2).max(1) as usize;
 
-        // Desktop solid fallback color for Fit/Center letterboxing
         let sys_col = GetSysColor(COLOR_DESKTOP);
         let fb_r = (sys_col & 0xFF) as u8;
         let fb_g = ((sys_col >> 8) & 0xFF) as u8;
@@ -277,7 +274,6 @@ unsafe fn load_cropped_wallpaper(
         let local_y0 = (win_y - mon_t - margin) as f32;
 
         if is_tile {
-            // Limit tile read to actual image dimensions (or small crop)
             let tw = src_w.min(1920);
             let th = src_h.min(1080);
             let stride = tw * 4;
@@ -304,7 +300,6 @@ unsafe fn load_cropped_wallpaper(
             return Some(out);
         }
 
-        // Map desired screen region to source wallpaper pixel rect
         let sx_f0 = (local_x0 - ox) * (src_w as f32 / dw);
         let sy_f0 = (local_y0 - oy) * (src_h as f32 / dh);
         let sx_f1 = (local_x0 + work_w as f32 - ox) * (src_w as f32 / dw);
@@ -317,7 +312,6 @@ unsafe fn load_cropped_wallpaper(
         let crop_w = (crop_x1 - crop_x0) as u32;
         let crop_h = (crop_y1 - crop_y0) as u32;
 
-        // Safety cap against extreme aspect/DPI ratios
         if crop_w.saturating_mul(crop_h) > 8_500_000 {
             return None;
         }
@@ -334,7 +328,6 @@ unsafe fn load_cropped_wallpaper(
             .CopyPixels(&wic_rc as *const WICRect, stride, &mut crop_buf)
             .ok()?;
 
-        // Bilinear resample crop -> widget + blur margin buffer
         let inv_scale_x = src_w as f32 / dw;
         let inv_scale_y = src_h as f32 / dh;
         for y in 0..work_h {
@@ -379,7 +372,34 @@ unsafe fn load_cropped_wallpaper(
     result
 }
 
-/// O(1)-per-pixel separable horizontal box blur pass (RGB channels, opaque alpha).
+/// Builds a synthetic dark environment buffer when no wallpaper file is configured
+/// (e.g., solid desktop background) so Liquid Glass still exhibits realistic lens depth.
+fn build_solid_fallback_backdrop(work_w: usize, work_h: usize, tint_rgb: [u8; 3]) -> Vec<u8> {
+    let sys_col = unsafe { GetSysColor(COLOR_DESKTOP) };
+    let dr = (sys_col & 0xFF) as f32;
+    let dg = ((sys_col >> 8) & 0xFF) as f32;
+    let db = ((sys_col >> 16) & 0xFF) as f32;
+
+    let mut out = vec![0u8; work_w * work_h * 4];
+    for y in 0..work_h {
+        let vy = y as f32 / work_h.max(1) as f32;
+        for x in 0..work_w {
+            let vx = x as f32 / work_w.max(1) as f32;
+            let orb1 = (-((vx - 0.22).powi(2) + (vy - 0.18).powi(2)) * 5.8).exp();
+            let orb2 = (-((vx - 0.80).powi(2) + (vy - 0.85).powi(2)) * 4.5).exp();
+            let r = (dr * 0.55 + tint_rgb[0] as f32 * 0.45 + orb1 * 92.0 + orb2 * 36.0).clamp(0.0, 255.0);
+            let g = (dg * 0.55 + tint_rgb[1] as f32 * 0.45 + orb1 * 116.0 + orb2 * 52.0).clamp(0.0, 255.0);
+            let b = (db * 0.55 + tint_rgb[2] as f32 * 0.45 + orb1 * 142.0 + orb2 * 78.0).clamp(0.0, 255.0);
+            let di = (y * work_w + x) * 4;
+            out[di] = b as u8;
+            out[di + 1] = g as u8;
+            out[di + 2] = r as u8;
+            out[di + 3] = 255;
+        }
+    }
+    out
+}
+
 fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
     if radius == 0 || w == 0 {
         dst.copy_from_slice(src);
@@ -417,7 +437,6 @@ fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
     }
 }
 
-/// O(1)-per-pixel separable vertical box blur pass (RGB channels, opaque alpha).
 fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
     if radius == 0 || h == 0 {
         dst.copy_from_slice(src);
@@ -502,18 +521,27 @@ fn rounded_rect_sdf(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> (f32, f32, f3
     )
 }
 
-/// Builds a single cached premultiplied-BGRA Liquid Glass bitmap combining:
-/// 1) Real desktop wallpaper cropped strictly to widget bounds
-/// 2) 3-pass separable Gaussian blur (preset-tuned)
-/// 3) Vibrancy boost so glass picks up rich ambient wallpaper hues
-/// 4) Rounded-rect SDF bevel refraction with subtle RGB chromatic dispersion
-/// 5) Directional Fresnel specular rim + caustic rebound
-/// 6) Tinted dark/user glass glaze + AA rounded-rect alpha mask
+#[inline]
+fn micro_grain(x: usize, y: usize) -> f32 {
+    let mut n = (x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263)) as u32;
+    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+    n ^= n >> 16;
+    (n as f32 / u32::MAX as f32) - 0.5
+}
+
+/// Builds a high-depth cached premultiplied-BGRA Liquid Glass bitmap combining:
+/// 1) Real cropped desktop wallpaper (or studio-lit dark environment fallback)
+/// 2) 3-pass separable Gaussian blur (tuned to Subtle / Clear / Frosted)
+/// 3) Thick convex meniscus SDF refraction with interior dome magnification
+/// 4) Tri-band RGB chromatic dispersion along curved corners & bevels
+/// 5) Adaptive environment sheen so dark/solid desktops still look unmistakably glassy
+/// 6) Specular crown arc, diagonal softbox sweep, caustic rebound & inner slab depth ring
+/// 7) Fine deterministic frost grain + anti-aliased rounded-rect alpha mask
 pub unsafe fn build_liquid_glass_bitmap(
     hwnd: HWND,
     key: &GlassSceneKey,
 ) -> Option<GlassBitmapBuffer> {
-    if key.w_px < 4 || key.h_px < 4 || key.wallpaper_path.is_empty() {
+    if key.w_px < 4 || key.h_px < 4 {
         return None;
     }
 
@@ -532,40 +560,62 @@ pub unsafe fn build_liquid_glass_bitmap(
 
     let scale = (key.dpi_x10 as f32 / 960.0).max(1.0);
     let base_blur_px = match key.blur_preset {
-        0 => 4.0,  // Subtle
-        2 => 15.0, // Frosted
-        _ => 9.0,  // Clear
+        0 => 4.5,  // Subtle
+        2 => 17.0, // Frosted
+        _ => 10.0, // Clear
     };
-    let blur_radius = ((base_blur_px * scale) / 1.7).round().clamp(2.0, 18.0) as usize;
-    let margin = (blur_radius * 2 + 12) as i32;
-
-    let mut work = load_cropped_wallpaper(
-        &key.wallpaper_path,
-        key.x,
-        key.y,
-        key.w_px,
-        key.h_px,
-        margin,
-        mon_l,
-        mon_t,
-        mon_w,
-        mon_h,
-        WallpaperInfo {
-            style: key.wallpaper_style,
-            tile: key.wallpaper_tile,
-        },
-    )?;
+    let blur_radius = ((base_blur_px * scale) / 1.65).round().clamp(2.0, 20.0) as usize;
+    let margin = (blur_radius * 2 + 28) as i32;
 
     let work_w = (key.w_px as i32 + margin * 2) as usize;
     let work_h = (key.h_px as i32 + margin * 2) as usize;
-    let mut tmp = vec![0u8; work.len()];
 
-    // 3-pass separable box blur approximates a true smooth Gaussian kernel
+    let mut work = if !key.wallpaper_path.is_empty() {
+        load_cropped_wallpaper(
+            &key.wallpaper_path,
+            key.x,
+            key.y,
+            key.w_px,
+            key.h_px,
+            margin,
+            mon_l,
+            mon_t,
+            mon_w,
+            mon_h,
+            WallpaperInfo {
+                style: key.wallpaper_style,
+                tile: key.wallpaper_tile,
+            },
+        )
+        .unwrap_or_else(|| build_solid_fallback_backdrop(work_w, work_h, key.tint_rgb))
+    } else {
+        build_solid_fallback_backdrop(work_w, work_h, key.tint_rgb)
+    };
+
+    let mut tmp = vec![0u8; work.len()];
     for _ in 0..3 {
         box_blur_h(&work, &mut tmp, work_w, work_h, blur_radius);
         box_blur_v(&tmp, &mut work, work_w, work_h, blur_radius);
     }
     drop(tmp);
+
+    // Measure ambient wallpaper luminance to adapt glass reflection strength on dark desktops.
+    let mut sum_luma = 0.0f32;
+    let mut sample_cnt = 0u32;
+    let step_y = (work_h / 16).max(1);
+    let step_x = (work_w / 16).max(1);
+    for y in (0..work_h).step_by(step_y) {
+        for x in (0..work_w).step_by(step_x) {
+            let idx = (y * work_w + x) * 4;
+            let b = work[idx] as f32 / 255.0;
+            let g = work[idx + 1] as f32 / 255.0;
+            let r = work[idx + 2] as f32 / 255.0;
+            sum_luma += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            sample_cnt += 1;
+        }
+    }
+    let avg_luma = if sample_cnt > 0 { sum_luma / sample_cnt as f32 } else { 0.2 };
+    let dark_scene_boost = (1.0 - (avg_luma / 0.42).clamp(0.0, 1.0)).powf(1.25);
 
     let out_w = key.w_px as usize;
     let out_h = key.h_px as usize;
@@ -574,29 +624,37 @@ pub unsafe fn build_liquid_glass_bitmap(
     let hx = out_w as f32 * 0.5;
     let hy = out_h as f32 * 0.5;
     let radius = key.radius_px as f32;
-    let bevel_w = (radius * 0.90).max(10.0 * scale).min(24.0 * scale);
+    let bevel_w = (radius * 1.15).max(16.0 * scale).min(38.0 * scale);
     let rim_f = key.rim_intensity as f32 / 100.0;
     let frost_tint_delta = match key.blur_preset {
-        0 => -0.07,
+        0 => -0.08,
         2 => 0.14,
         _ => 0.0,
     };
-    let tint_a = ((key.tint_opacity as f32 / 100.0) + frost_tint_delta).clamp(0.05, 0.90);
+    let tint_a = ((key.tint_opacity as f32 / 100.0) + frost_tint_delta).clamp(0.04, 0.88);
     let sat_boost = match key.blur_preset {
-        0 => 1.18,
-        2 => 1.16,
-        _ => 1.24,
+        0 => 1.24,
+        2 => 1.20,
+        _ => 1.32,
     };
+    let grain_amp = match key.blur_preset {
+        0 => 1.2,
+        2 => 4.2,
+        _ => 2.4,
+    };
+
     let tr = key.tint_rgb[0] as f32;
     let tg = key.tint_rgb[1] as f32;
     let tb = key.tint_rgb[2] as f32;
-    let refract_max = (9.5 + rim_f * 9.0) * scale;
-    let chroma_disp = (0.7 + rim_f * 1.4) * scale;
+    let refract_max = (18.0 + rim_f * 16.0) * scale;
+    let chroma_disp = (1.5 + rim_f * 2.6) * scale;
 
     for oy in 0..out_h {
         let py = oy as f32 + 0.5 - hy;
+        let vn = oy as f32 / out_h.max(1) as f32;
         for ox in 0..out_w {
             let px = ox as f32 + 0.5 - hx;
+            let un = ox as f32 / out_w.max(1) as f32;
             let (sd, nx, ny) = rounded_rect_sdf(px, py, hx, hy, radius);
             let coverage = (-sd + 0.65).clamp(0.0, 1.0);
             if coverage <= 0.002 {
@@ -607,47 +665,77 @@ pub unsafe fn build_liquid_glass_bitmap(
             let base_sx = ox as f32 + margin as f32;
             let base_sy = oy as f32 + margin as f32;
 
-            // Subtle curved-glass bevel refraction along SDF surface normal + slight center magnification
+            // Curved convex glass meniscus profile (stronger Snell bend toward outer rim)
             let edge_t = if depth < bevel_w {
                 let u = 1.0 - (depth / bevel_w);
-                u * u * (2.2 - 1.2 * u)
+                u * u * (2.6 - 1.6 * u)
             } else {
                 0.0
             };
 
-            let mag_x = -px * 0.006;
-            let mag_y = -py * 0.006;
-            let disp_x = nx * edge_t * refract_max + mag_x;
-            let disp_y = ny * edge_t * refract_max + mag_y;
+            // Dome magnification pulls center subtly inward for authentic thick-lens feel
+            let dome_mag_x = -px * (0.015 + rim_f * 0.010);
+            let dome_mag_y = -py * (0.015 + rim_f * 0.010);
+            let disp_x = nx * edge_t * refract_max + dome_mag_x;
+            let disp_y = ny * edge_t * refract_max + dome_mag_y;
             let cd = edge_t * chroma_disp;
 
+            // Tri-band chromatic dispersion sampled along curved normal
             let b_raw = sample_bilinear_channel(&work, work_w, work_h, base_sx + disp_x - nx * cd, base_sy + disp_y - ny * cd, 0);
             let g_raw = sample_bilinear_channel(&work, work_w, work_h, base_sx + disp_x, base_sy + disp_y, 1);
             let r_raw = sample_bilinear_channel(&work, work_w, work_h, base_sx + disp_x + nx * cd, base_sy + disp_y + ny * cd, 2);
 
-            // Optical vibrancy boost around Rec.709 luminance
+            // Vibrancy boost so refracted wallpaper colors glow cleanly through glass
             let luma = 0.2126 * r_raw + 0.7152 * g_raw + 0.0722 * b_raw;
             let mut r = (luma + (r_raw - luma) * sat_boost).clamp(0.0, 255.0);
             let mut g = (luma + (g_raw - luma) * sat_boost).clamp(0.0, 255.0);
             let mut b = (luma + (b_raw - luma) * sat_boost).clamp(0.0, 255.0);
 
-            // User dark/colored glass tint
+            // Adaptive cool studio environment reflection so black/dark wallpapers still look glassy
+            let sky_curve = (1.0 - vn).powf(2.4);
+            let env_glow = (0.08 + sky_curve * 0.20) * dark_scene_boost * (0.45 + rim_f * 0.55);
+            r = (r + (205.0 - r) * env_glow).clamp(0.0, 255.0);
+            g = (g + (222.0 - g) * env_glow).clamp(0.0, 255.0);
+            b = (b + (248.0 - b) * env_glow).clamp(0.0, 255.0);
+
+            // User dark/colored glaze tint
             r = r * (1.0 - tint_a) + tr * tint_a;
             g = g * (1.0 - tint_a) + tg * tint_a;
             b = b * (1.0 - tint_a) + tb * tint_a;
 
-            // Internal optical brightness curve: subtle top-lit sheen & Fresnel rim glow
-            let top_light = (1.0 - (oy as f32 / out_h.max(1) as f32)).powf(2.1) * (0.045 + rim_f * 0.075);
-            let dir_tl = ((-nx * 0.72 - ny * 0.69).max(0.0)).powf(1.35);
-            let dir_br = ((nx * 0.72 + ny * 0.69).max(0.0)).powf(1.55);
-            let rim_band = (-(depth - 1.2).abs() / (3.2 * scale)).exp();
-            let fresnel = (dir_tl * 0.56 + dir_br * 0.22 + 0.08) * rim_band * (0.25 + rim_f * 0.75);
-            let inner_bevel = edge_t * (dir_tl * 0.08 + dir_br * 0.04) * rim_f;
-            let glow = (top_light + fresnel + inner_bevel).clamp(0.0, 0.78);
+            // Subtle inner thickness shadow ring right behind the bright meniscus rim
+            let inner_shadow_band = (-((depth - bevel_w * 0.36).abs()) / (bevel_w * 0.34)).exp();
+            let depth_shade = inner_shadow_band * (0.14 + 0.10 * rim_f);
+            r *= 1.0 - depth_shade;
+            g *= 1.0 - depth_shade;
+            b *= 1.0 - depth_shade;
 
-            r = (r + (255.0 - r) * glow).clamp(0.0, 255.0);
-            g = (g + (255.0 - g) * glow).clamp(0.0, 255.0);
-            b = (b + (255.0 - b) * glow).clamp(0.0, 255.0);
+            // Diagonal glossy overhead softbox sweep across the glass dome
+            let diag = (un * 0.62 + vn * 0.78 - 0.18).abs();
+            let gloss_band = (-(diag * diag) / 0.045).exp() * (0.045 + rim_f * 0.095) * (1.0 - vn * 0.55);
+
+            // Sharp directional Fresnel crown arc (top-left light + bottom-right caustic rebound)
+            let dir_tl = ((-nx * 0.72 - ny * 0.69).max(0.0)).powf(1.25);
+            let dir_br = ((nx * 0.72 + ny * 0.69).max(0.0)).powf(1.45);
+            let rim_sharp = (-(depth - 1.15 * scale).abs() / (1.8 * scale)).exp();
+            let rim_soft = (-(depth - 3.2 * scale).abs() / (6.8 * scale)).exp();
+
+            let crown_arc = (dir_tl * 0.78 + dir_br * 0.38 + 0.14) * rim_sharp * (0.35 + rim_f * 0.65);
+            let meniscus_glow = (dir_tl * 0.24 + dir_br * 0.14 + 0.05) * rim_soft * (0.30 + rim_f * 0.70);
+
+            // Subtle top-to-bottom internal lens reflection
+            let top_light = (1.0 - vn).powf(2.6) * (0.06 + rim_f * 0.10);
+
+            // Slight prismatic tint inside the caustic bevel
+            let caustic_warm = dir_br * edge_t * 0.09 * rim_f;
+            let caustic_cool = dir_tl * edge_t * 0.11 * rim_f;
+
+            let total_spec = (top_light + gloss_band + crown_arc + meniscus_glow).clamp(0.0, 0.88);
+            let grain = micro_grain(ox, oy) * grain_amp;
+
+            r = (r + (255.0 - r) * (total_spec + caustic_warm * 0.8) + grain).clamp(0.0, 255.0);
+            g = (g + (255.0 - g) * (total_spec + caustic_cool * 0.35 + caustic_warm * 0.3) + grain).clamp(0.0, 255.0);
+            b = (b + (255.0 - b) * (total_spec + caustic_cool * 0.95) + grain).clamp(0.0, 255.0);
 
             // Premultiplied BGRA output
             let di = (oy * out_w + ox) * 4;

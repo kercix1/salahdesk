@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod glass;
 mod menu;
 mod prayer;
@@ -12,31 +13,32 @@ use crate::prayer::calculate_schedule;
 use crate::renderer::{AppState, Renderer, CAPTION_BTN_W, TITLEBAR_H};
 use crate::settings::{
     parse_hex_rgb, rgb_to_hex, AsrMethod, BackdropMaterial, ClockFormat, DensityMode,
-    GlassBlurPreset, PageId, ScreenCorner, Settings, SurfaceStyle, WidgetLayout, ACCENT_SWATCHES,
-    BG_SWATCHES, BORDER_SWATCHES, CITY_PRESETS, FONT_FAMILIES, LANGUAGES,
+    GlassBlurPreset, PageId, ScreenCorner, Settings, SoundPreset, SurfaceStyle, WidgetLayout,
+    ACCENT_SWATCHES, BG_SWATCHES, BORDER_SWATCHES, CITY_PRESETS, FONT_FAMILIES, LANGUAGES,
 };
 use crate::ui::{ControlAction, RectF, TextFieldId};
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
 use std::path::Path;
 use std::rc::Rc;
 use windows::core::{w, Result, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HINSTANCE,
-    HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HGLOBAL,
+    HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-    DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE,
-    DWM_WINDOW_CORNER_PREFERENCE,
+    DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
@@ -74,28 +76,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDI_APPLICATION, LR_DEFAULTCOLOR, MESSAGEBOX_STYLE, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
     SC_MINIMIZE, SC_RESTORE, SET_WINDOW_POS_FLAGS, SIZE_MINIMIZED, SM_CXDRAG, SM_CXFRAME,
     SM_CXPADDEDBORDER, SM_CXSCREEN, SM_CYDRAG, SM_CYFRAME, SM_CYSCREEN, SPI_SETDESKWALLPAPER,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WINDOWPOS,
-    WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_TIMECHANGE, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    WA_INACTIVE, WINDOWPOS, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND,
+    WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
-
-#[link(name = "winmm")]
-extern "system" {
-    fn mciSendStringW(
-        lpsz_command: *const u16,
-        lpsz_return_string: *mut u16,
-        cch_return: u32,
-        hwnd_callback: *mut c_void,
-    ) -> u32;
-}
 
 const TIMER_TICK_ID: usize = 1;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_USER_INVALIDATE_GLASS: u32 = WM_APP + 2;
+const WM_USER_URL_DOWNLOAD_DONE: u32 = WM_APP + 3;
 const ID_TRAY_ICON: u32 = 1;
 
 const IDM_OPEN_SETTINGS: usize = 1001;
@@ -117,7 +110,6 @@ struct SharedCtx {
     widget_dpi: Cell<f32>,
     settings_dpi: Cell<f32>,
     timer_interval_ms: Cell<u32>,
-    trim_counter: Cell<u32>,
 }
 
 struct WidgetWinData {
@@ -176,47 +168,52 @@ unsafe fn sync_windows_timezone(ctx: &SharedCtx, show_feedback: bool) -> bool {
     changed
 }
 
-unsafe fn mci_cmd(cmd: &str) -> u32 {
-    let wcmd = wide_null(cmd);
-    mciSendStringW(wcmd.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut())
-}
-
-fn resolve_adhan_path(settings: &Settings) -> Option<String> {
-    if let Some(ref p) = settings.adhan_audio_path {
-        if !p.is_empty() && Path::new(p).exists() {
-            return Some(p.clone());
+unsafe fn play_selected_sound(settings: &Settings) -> Option<String> {
+    if let Some((path, label)) = audio::resolve_sound_path(settings) {
+        if audio::play_sound_path(&path, settings.adhan_volume) {
+            return Some(label);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for name in ["adhan.wav", "adhan.mp3", "adhan.m4a"] {
-                let candidate = dir.join(name);
-                if candidate.exists() {
-                    return Some(candidate.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
+    let _ = MessageBeep(MESSAGEBOX_STYLE(0x40));
     None
 }
 
-unsafe fn play_adhan_audio(path: Option<&str>, volume_pct: i32) {
-    let _ = mci_cmd("stop salahdesk_adhan");
-    let _ = mci_cmd("close salahdesk_adhan");
-    if let Some(p) = path {
-        let escaped = p.replace('"', "");
-        let open = format!("open \"{}\" type mpegvideo alias salahdesk_adhan", escaped);
-        if mci_cmd(&open) == 0 {
-            let vol_1000 = (volume_pct.clamp(10, 100) * 10).clamp(0, 1000);
-            let _ = mci_cmd(&format!("setaudio salahdesk_adhan volume to {}", vol_1000));
-            if mci_cmd("play salahdesk_adhan") == 0 {
-                return;
+unsafe fn read_clipboard_text() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
             }
-            let _ = mci_cmd("close salahdesk_adhan");
         }
     }
-    // Gentle built-in Windows chime fallback if no audio file is selected or playback fails.
-    let _ = MessageBeep(MESSAGEBOX_STYLE(0x40));
+    struct GlobalLockGuard(HGLOBAL);
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = GlobalUnlock(self.0);
+            }
+        }
+    }
+
+    if OpenClipboard(None).is_err() {
+        return None;
+    }
+    let _cb = ClipboardGuard;
+    let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+    let hglobal = HGLOBAL(handle.0);
+    let ptr = GlobalLock(hglobal) as *const u16;
+    if ptr.is_null() {
+        return None;
+    }
+    let _lock = GlobalLockGuard(hglobal);
+    let mut len = 0usize;
+    while len < 4096 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    let slice = std::slice::from_raw_parts(ptr, len);
+    Some(String::from_utf16_lossy(slice))
 }
 
 unsafe fn browse_adhan_file(owner: HWND) -> Option<String> {
@@ -402,11 +399,30 @@ unsafe fn apply_dwm_settings(hwnd: HWND, settings: &Settings) {
         std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
     );
 
+    // Suppress Windows 11's bright white WS_THICKFRAME border on dark theme.
+    const DWM_COLOR_NONE: u32 = 0xFFFF_FFFE; // dwmapi.h DWMWA_COLOR_NONE
+    let border_color: u32 = if settings.dwm_rounded_corners {
+        0x0040_3D3D // subtle dark grey (#3D3D40 in 0x00BBGGRR)
+    } else {
+        DWM_COLOR_NONE
+    };
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &border_color as *const _ as *const _,
+        std::mem::size_of::<u32>() as u32,
+    );
+
+    let m = if settings.dwm_rounded_corners && settings.backdrop_material != BackdropMaterial::Solid {
+        1
+    } else {
+        0
+    };
     let margins = MARGINS {
-        cxLeftWidth: 1,
-        cxRightWidth: 1,
-        cyTopHeight: 1,
-        cyBottomHeight: 1,
+        cxLeftWidth: m,
+        cxRightWidth: m,
+        cyTopHeight: m,
+        cyBottomHeight: m,
     };
     let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 }
@@ -430,6 +446,15 @@ unsafe fn apply_dwm_widget(hwnd: HWND, settings: &Settings) {
         DWMWA_WINDOW_CORNER_PREFERENCE,
         &corners as *const _ as *const _,
         std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+    );
+
+    const DWM_COLOR_NONE: u32 = 0xFFFF_FFFE; // dwmapi.h DWMWA_COLOR_NONE
+    let no_border: u32 = DWM_COLOR_NONE;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &no_border as *const _ as *const _,
+        std::mem::size_of::<u32>() as u32,
     );
 
     let backdrop: DWM_SYSTEMBACKDROP_TYPE = match settings.surface_style {
@@ -668,7 +693,7 @@ unsafe fn destroy_settings_window(ctx: &Rc<SharedCtx>) {
     trim_working_set();
 }
 
-unsafe fn show_context_menu(_anchor_hwnd: HWND, ctx: &Rc<SharedCtx>) {
+unsafe fn show_context_menu(_anchor_hwnd: HWND, ctx: &Rc<SharedCtx>, from_tray: bool) {
     let (widget_visible, locked, accent_rgb, bg_rgb, corner_radius) = {
         let st = ctx.state.borrow();
         (
@@ -703,6 +728,7 @@ unsafe fn show_context_menu(_anchor_hwnd: HWND, ctx: &Rc<SharedCtx>) {
         accent_rgb,
         bg_rgb,
         corner_radius,
+        from_tray,
     );
 
     if let Some(cmd) = chosen {
@@ -774,6 +800,8 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
     let mut sys_cmd: Option<usize> = None;
     let mut want_browse_adhan = false;
     let mut want_test_adhan = false;
+    let mut want_stop_audio = false;
+    let mut want_download_url: Option<(String, bool)> = None;
     let mut want_sync_tz = false;
 
     {
@@ -843,7 +871,9 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
                 state.show_toast(format!("Language: {}", lang));
             }
             ControlAction::ResetDefaults => {
+                let completed = state.settings.onboarding_completed;
                 state.settings = Settings::default();
+                state.settings.onboarding_completed = completed;
                 state.sync_hex_fields();
                 apply_dwm_settings(hwnd, &state.settings);
                 state.show_toast("All settings restored to defaults");
@@ -1010,11 +1040,31 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
             ControlAction::ToggleNotifications => state.settings.notifications_enabled = !state.settings.notifications_enabled,
             ControlAction::SetLeadTime(m) => state.settings.lead_time_minutes = m,
             ControlAction::TogglePlayAdhan => state.settings.play_adhan_audio = !state.settings.play_adhan_audio,
+            ControlAction::SelectSoundPreset(code) => {
+                let preset = SoundPreset::from_code(code);
+                state.settings.selected_sound = preset;
+                state.settings.play_adhan_audio = true;
+                state.show_toast(format!("Sound: {}", preset.label()));
+            }
             ControlAction::BrowseAdhanAudio => want_browse_adhan = true,
+            ControlAction::DownloadSoundUrl => {
+                if !state.url_downloading {
+                    let url = state.sound_url.trim().to_string();
+                    if url.is_empty() {
+                        state.show_toast("Paste a direct audio URL first");
+                    } else {
+                        state.url_downloading = true;
+                        state.show_toast("Downloading sound\u{2026}");
+                        want_download_url = Some((url, state.settings.portable_config_mode));
+                    }
+                }
+            }
             ControlAction::TestAdhanAudio => want_test_adhan = true,
+            ControlAction::StopAudioPreview => want_stop_audio = true,
             ControlAction::ClearAdhanAudio => {
                 state.settings.adhan_audio_path = None;
-                state.show_toast("Cleared custom Adhan audio");
+                state.settings.selected_sound = SoundPreset::DefaultAdhan;
+                state.show_toast("Reset to embedded Default Adhan");
             }
             ControlAction::ToggleQuietHours => state.settings.quiet_hours_enabled = !state.settings.quiet_hours_enabled,
             ControlAction::TogglePrayerAlert(i) => match i {
@@ -1050,6 +1100,20 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
                 }
             }
             ControlAction::ToggleLogging => state.settings.diagnostic_logging = !state.settings.diagnostic_logging,
+            ControlAction::OpenTutorial => {
+                state.onboarding_open = true;
+                state.onboarding_step = 0;
+            }
+            ControlAction::OnboardingNext => {
+                state.onboarding_step = (state.onboarding_step + 1).min(3);
+            }
+            ControlAction::OnboardingBack => {
+                state.onboarding_step = state.onboarding_step.saturating_sub(1);
+            }
+            ControlAction::OnboardingDismiss => {
+                state.onboarding_open = false;
+                state.settings.onboarding_completed = true;
+            }
             _ => {}
         }
         state.settings.save();
@@ -1064,6 +1128,11 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
         sync_windows_timezone(ctx, true);
     }
 
+    if want_stop_audio {
+        audio::stop_audio();
+        ctx.state.borrow_mut().show_toast("Audio stopped");
+    }
+
     if want_browse_adhan {
         if let Some(picked) = browse_adhan_file(hwnd) {
             let fname = Path::new(&picked)
@@ -1073,26 +1142,35 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
                 .to_string();
             let mut st = ctx.state.borrow_mut();
             st.settings.adhan_audio_path = Some(picked);
+            st.settings.selected_sound = SoundPreset::Custom;
             st.settings.play_adhan_audio = true;
             st.settings.save();
-            st.show_toast(format!("Adhan set: {}", fname));
+            st.show_toast(format!("Custom sound: {}", fname));
         }
     }
 
+    if let Some((url, portable)) = want_download_url {
+        let wh_raw = ctx.widget_hwnd.get().0 as usize;
+        std::thread::spawn(move || {
+            let res = audio::download_sound_url(&url, portable);
+            let raw = Box::into_raw(Box::new(res));
+            let wh = HWND(wh_raw as *mut _);
+            unsafe {
+                if PostMessageW(wh, WM_USER_URL_DOWNLOAD_DONE, WPARAM(0), LPARAM(raw as isize))
+                    .is_err()
+                {
+                    drop(Box::from_raw(raw));
+                }
+            }
+        });
+    }
+
     if want_test_adhan {
-        let (path, vol) = {
-            let st = ctx.state.borrow();
-            (resolve_adhan_path(&st.settings), st.settings.adhan_volume)
-        };
-        play_adhan_audio(path.as_deref(), vol);
-        let msg = if let Some(ref p) = path {
-            let fname = Path::new(p)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Adhan");
-            format!("Playing: {}", fname)
-        } else {
-            "No audio file set — played system chime".to_string()
+        let settings_snap = ctx.state.borrow().settings.clone();
+        let played = play_selected_sound(&settings_snap);
+        let msg = match played {
+            Some(label) => format!("Playing: {}", label),
+            None => "Playback failed — played system chime".to_string(),
         };
         ctx.state.borrow_mut().show_toast(msg);
     }
@@ -1143,7 +1221,7 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_RBUTTONUP {
-                show_context_menu(hwnd, &data.ctx);
+                show_context_menu(hwnd, &data.ctx, true);
             } else if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
                 let visible = data.ctx.state.borrow().settings.show_widget;
                 if !visible {
@@ -1160,7 +1238,7 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            show_context_menu(hwnd, &data.ctx);
+            show_context_menu(hwnd, &data.ctx, false);
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -1280,6 +1358,37 @@ unsafe extern "system" fn widget_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_USER_URL_DOWNLOAD_DONE => {
+            if lparam.0 != 0 {
+                let res = *Box::from_raw(lparam.0 as *mut std::result::Result<String, String>);
+                {
+                    let mut st = data.ctx.state.borrow_mut();
+                    st.url_downloading = false;
+                    match res {
+                        Ok(path) => {
+                            let fname = Path::new(&path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("custom audio")
+                                .to_string();
+                            st.settings.adhan_audio_path = Some(path);
+                            st.settings.selected_sound = SoundPreset::Custom;
+                            st.settings.play_adhan_audio = true;
+                            st.settings.save();
+                            st.show_toast(format!("Saved: {}", fname));
+                        }
+                        Err(err) => {
+                            st.show_toast(err);
+                        }
+                    }
+                }
+                let sh = data.ctx.settings_hwnd.get();
+                if !sh.0.is_null() {
+                    let _ = InvalidateRect(sh, None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_SIZE => {
             let w_px = (lparam.0 & 0xFFFF) as u32;
             let h_px = ((lparam.0 >> 16) & 0xFFFF) as u32;
@@ -1331,10 +1440,7 @@ unsafe extern "system" fn widget_wnd_proc(
                                 let key = (now.wYear, now.wMonth, now.wDay, idx);
                                 if st.last_adhan_key != Some(key) {
                                     st.last_adhan_key = Some(key);
-                                    fire = Some((
-                                        resolve_adhan_path(&st.settings),
-                                        st.settings.adhan_volume,
-                                    ));
+                                    fire = Some(st.settings.clone());
                                 }
                                 break;
                             }
@@ -1344,8 +1450,8 @@ unsafe extern "system" fn widget_wnd_proc(
                 (st.settings.clone(), st.settings.trim_memory_idle, fire)
             };
 
-            if let Some((path, vol)) = trigger_audio {
-                play_adhan_audio(path.as_deref(), vol);
+            if let Some(ref s) = trigger_audio {
+                let _ = play_selected_sound(s);
             }
 
             // Dirty-bit repainting: skip WM_PAINT completely when visual output is unchanged.
@@ -1357,12 +1463,7 @@ unsafe extern "system" fn widget_wnd_proc(
             if !sh.0.is_null() {
                 let _ = InvalidateRect(sh, None, false);
             } else if trim_idle {
-                let c = data.ctx.trim_counter.get().wrapping_add(1);
-                data.ctx.trim_counter.set(c);
-                let interval = data.ctx.timer_interval_ms.get();
-                if interval >= 10_000 || c % 15 == 0 {
-                    trim_working_set();
-                }
+                trim_working_set();
             }
             update_widget_timer(&data.ctx);
             LRESULT(0)
@@ -1383,6 +1484,9 @@ unsafe extern "system" fn widget_wnd_proc(
                 .renderer
                 .render_widget_window(hwnd, w_px, h_px, dpi, &settings, lw, lh);
             let _ = EndPaint(hwnd, &ps);
+            if data.ctx.settings_hwnd.get().0.is_null() && settings.trim_memory_idle {
+                trim_working_set();
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1594,17 +1698,90 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
+        WM_ACTIVATE => {
+            let state = (wparam.0 & 0xFFFF) as u32;
+            if state == WA_INACTIVE && data.ctx.state.borrow().settings.trim_memory_idle {
+                trim_working_set();
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let ctrl = key_down(VK_CONTROL.0);
             let alt = key_down(VK_MENU.0);
 
+            let clip_paste = if ctrl && vk == b'V' as u16 {
+                read_clipboard_text()
+            } else {
+                None
+            };
+
             let mut should_close = false;
             let mut sync_widget = false;
+            let mut trigger_download: Option<(String, bool)> = None;
             let mut handled = true;
             {
                 let mut st = data.ctx.state.borrow_mut();
-                if ctrl && vk == b'K' as u16 {
+                if st.onboarding_open {
+                    if vk == VK_ESCAPE.0 {
+                        st.onboarding_open = false;
+                        st.settings.onboarding_completed = true;
+                        st.settings.save();
+                    } else if vk == VK_RIGHT.0 || vk == VK_RETURN.0 {
+                        if st.onboarding_step >= 3 {
+                            st.onboarding_open = false;
+                            st.settings.onboarding_completed = true;
+                            st.settings.save();
+                        } else {
+                            st.onboarding_step += 1;
+                        }
+                    } else if vk == VK_LEFT.0 {
+                        st.onboarding_step = st.onboarding_step.saturating_sub(1);
+                    } else {
+                        handled = false;
+                    }
+                } else if ctrl && vk == b'V' as u16 {
+                    if let (Some(text), Some(field)) = (clip_paste, st.focused_field.clone()) {
+                        match field {
+                            TextFieldId::SoundUrl => {
+                                let clean: String = text
+                                    .chars()
+                                    .filter(|c| !c.is_control() && *c != ' ')
+                                    .take(512)
+                                    .collect();
+                                if !clean.is_empty() {
+                                    st.sound_url = clean;
+                                }
+                            }
+                            TextFieldId::Search => {
+                                let clean: String = text
+                                    .chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(48)
+                                    .collect();
+                                if !clean.is_empty() {
+                                    st.search_query = clean;
+                                }
+                            }
+                            TextFieldId::AccentHex | TextFieldId::BgHex | TextFieldId::BorderHex => {
+                                let clean: String = text
+                                    .chars()
+                                    .filter(|c| c.is_ascii_hexdigit() || *c == '#')
+                                    .take(7)
+                                    .map(|c| c.to_ascii_uppercase())
+                                    .collect();
+                                if let Some(buf) = st.active_field_mut() {
+                                    *buf = clean;
+                                }
+                                if st.try_apply_hex_field(&field) {
+                                    sync_widget = true;
+                                }
+                            }
+                        }
+                    } else {
+                        handled = false;
+                    }
+                } else if ctrl && vk == b'K' as u16 {
                     st.sidebar_open = true;
                     st.focused_field = Some(TextFieldId::Search);
                 } else if alt && vk == VK_LEFT.0 {
@@ -1615,6 +1792,8 @@ unsafe extern "system" fn settings_wnd_proc(
                     if let Some(f) = st.focused_field.take() {
                         if matches!(f, TextFieldId::Search) {
                             st.search_query.clear();
+                        } else if matches!(f, TextFieldId::SoundUrl) {
+                            // leave typed URL intact
                         } else {
                             st.sync_hex_fields();
                         }
@@ -1623,7 +1802,18 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 } else if vk == VK_RETURN.0 {
                     if let Some(f) = st.focused_field.clone() {
-                        if !matches!(f, TextFieldId::Search) {
+                        if matches!(f, TextFieldId::SoundUrl) {
+                            if !st.url_downloading {
+                                let url = st.sound_url.trim().to_string();
+                                if url.is_empty() {
+                                    st.show_toast("Paste a direct audio URL first");
+                                } else {
+                                    st.url_downloading = true;
+                                    st.show_toast("Downloading sound\u{2026}");
+                                    trigger_download = Some((url, st.settings.portable_config_mode));
+                                }
+                            }
+                        } else if !matches!(f, TextFieldId::Search) {
                             if st.try_apply_hex_field(&f) {
                                 st.sync_hex_fields();
                                 st.focused_field = None;
@@ -1656,6 +1846,26 @@ unsafe extern "system" fn settings_wnd_proc(
                     handled = false;
                 }
             }
+            if let Some((url, portable)) = trigger_download {
+                let wh_raw = data.ctx.widget_hwnd.get().0 as usize;
+                std::thread::spawn(move || {
+                    let res = audio::download_sound_url(&url, portable);
+                    let raw = Box::into_raw(Box::new(res));
+                    let wh = HWND(wh_raw as *mut _);
+                    unsafe {
+                        if PostMessageW(
+                            wh,
+                            WM_USER_URL_DOWNLOAD_DONE,
+                            WPARAM(0),
+                            LPARAM(raw as isize),
+                        )
+                        .is_err()
+                        {
+                            drop(Box::from_raw(raw));
+                        }
+                    }
+                });
+            }
             if should_close {
                 let ctx = Rc::clone(&data.ctx);
                 destroy_settings_window(&ctx);
@@ -1675,11 +1885,20 @@ unsafe extern "system" fn settings_wnd_proc(
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 if !ch.is_control() {
                     let mut st = data.ctx.state.borrow_mut();
+                    if st.onboarding_open {
+                        return LRESULT(0);
+                    }
                     if let Some(field) = st.focused_field.clone() {
                         match field {
                             TextFieldId::Search => {
                                 if st.search_query.len() < 48 {
                                     st.search_query.push(ch);
+                                    redraw = true;
+                                }
+                            }
+                            TextFieldId::SoundUrl => {
+                                if ch != ' ' && st.sound_url.len() < 512 {
+                                    st.sound_url.push(ch);
                                     redraw = true;
                                 }
                             }
@@ -1695,14 +1914,14 @@ unsafe extern "system" fn settings_wnd_proc(
                                         TextFieldId::AccentHex => st.accent_hex.as_str(),
                                         TextFieldId::BgHex => st.bg_hex.as_str(),
                                         TextFieldId::BorderHex => st.border_hex.as_str(),
-                                        TextFieldId::Search => "",
+                                        TextFieldId::Search | TextFieldId::SoundUrl => "",
                                     };
                                     if let Some(rgb) = parse_hex_rgb(candidate) {
                                         match field {
                                             TextFieldId::AccentHex => st.settings.accent_rgb = rgb,
                                             TextFieldId::BgHex => st.settings.widget_bg_rgb = rgb,
                                             TextFieldId::BorderHex => st.settings.widget_border_rgb = rgb,
-                                            TextFieldId::Search => {}
+                                            TextFieldId::Search | TextFieldId::SoundUrl => {}
                                         }
                                         st.settings.save();
                                         sync_widget = true;
@@ -1782,7 +2001,6 @@ fn main() -> Result<()> {
             widget_dpi: Cell::new(96.0),
             settings_dpi: Cell::new(96.0),
             timer_interval_ms: Cell::new(0),
-            trim_counter: Cell::new(0),
         });
         let _ = sync_windows_timezone(&ctx, false);
 
@@ -1865,8 +2083,9 @@ fn main() -> Result<()> {
         let _ = ShowWindow(widget_hwnd, if settings.show_widget { SW_SHOW } else { SW_HIDE });
         let _ = InvalidateRect(widget_hwnd, None, false);
 
-        // 3. Only create Settings window if explicitly launched with --settings
-        if open_settings_arg {
+        // 3. Create Settings window on --settings or first launch (onboarding tutorial)
+        let auto_open_settings = open_settings_arg || !settings.onboarding_completed;
+        if auto_open_settings {
             open_settings_window(&ctx);
         }
 
@@ -1875,7 +2094,7 @@ fn main() -> Result<()> {
 
         // 5. Configure idle timer and trim startup working set immediately
         update_widget_timer(&ctx);
-        if !open_settings_arg && settings.trim_memory_idle {
+        if !auto_open_settings && settings.trim_memory_idle {
             trim_working_set();
         }
 
@@ -1886,6 +2105,7 @@ fn main() -> Result<()> {
             DispatchMessageW(&msg);
         }
 
+        audio::stop_audio();
         let nid = build_tray_nid(widget_hwnd, icon_small);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         if let Some(h) = single_mutex {

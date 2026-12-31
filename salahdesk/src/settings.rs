@@ -187,6 +187,65 @@ pub enum GlassBlurPreset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SoundPreset {
+    DefaultAdhan,
+    SoftBell,
+    WarmGong,
+    TwinChime,
+    SubtlePing,
+    Custom,
+}
+
+impl SoundPreset {
+    pub const ALL: [SoundPreset; 6] = [
+        Self::DefaultAdhan,
+        Self::SoftBell,
+        Self::WarmGong,
+        Self::TwinChime,
+        Self::SubtlePing,
+        Self::Custom,
+    ];
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            0 => Self::DefaultAdhan,
+            1 => Self::SoftBell,
+            2 => Self::WarmGong,
+            3 => Self::TwinChime,
+            4 => Self::SubtlePing,
+            _ => Self::Custom,
+        }
+    }
+
+    pub fn to_code(self) -> u8 {
+        match self {
+            Self::DefaultAdhan => 0,
+            Self::SoftBell => 1,
+            Self::WarmGong => 2,
+            Self::TwinChime => 3,
+            Self::SubtlePing => 4,
+            Self::Custom => 5,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DefaultAdhan => "Default Adhan",
+            Self::SoftBell => "Soft Bell",
+            Self::WarmGong => "Warm Gong",
+            Self::TwinChime => "Twin Chime",
+            Self::SubtlePing => "Subtle Ping",
+            Self::Custom => "Custom audio",
+        }
+    }
+
+    pub fn cycle_next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WidgetLayout {
     Vertical,
     Horizontal,
@@ -380,18 +439,20 @@ pub struct Settings {
     pub notifications_enabled: bool,
     pub lead_time_minutes: i32,
     pub play_adhan_audio: bool,
+    pub selected_sound: SoundPreset,
     pub adhan_audio_path: Option<String>,
     pub adhan_volume: i32,
     pub quiet_hours_enabled: bool,
     pub toast_duration_seconds: i32,
     pub alerts: PrayerAlerts,
 
-    // Advanced
+    // Advanced & Onboarding
     pub hardware_acceleration: bool,
     pub dwm_rounded_corners: bool,
     pub trim_memory_idle: bool,
     pub portable_config_mode: bool,
     pub diagnostic_logging: bool,
+    pub onboarding_completed: bool,
 }
 
 impl Default for Settings {
@@ -419,11 +480,11 @@ impl Default for Settings {
             widget_font_weight: FontWeightOpt::Medium,
             widget_letter_spacing: 0,
 
-            widget_bg_rgb: [36, 36, 39],
-            widget_opacity: 92,
+            widget_bg_rgb: [32, 32, 34],
+            widget_opacity: 94,
             surface_style: SurfaceStyle::Solid,
-            glass_tint_opacity: 32,
-            glass_rim_intensity: 65,
+            glass_tint_opacity: 28,
+            glass_rim_intensity: 75,
             glass_blur_preset: GlassBlurPreset::Clear,
             widget_border_enabled: true,
             widget_border_thickness: 1,
@@ -461,8 +522,9 @@ impl Default for Settings {
             notifications_enabled: true,
             lead_time_minutes: 10,
             play_adhan_audio: true,
+            selected_sound: SoundPreset::DefaultAdhan,
             adhan_audio_path: None,
-            adhan_volume: 65,
+            adhan_volume: 70,
             quiet_hours_enabled: false,
             toast_duration_seconds: 8,
             alerts: PrayerAlerts::default(),
@@ -472,6 +534,7 @@ impl Default for Settings {
             trim_memory_idle: true,
             portable_config_mode: false,
             diagnostic_logging: false,
+            onboarding_completed: false,
         }
     }
 }
@@ -635,6 +698,10 @@ impl Settings {
         // Preserve legacy whole-hour timezone when upgrading old configs.
         if !raw.contains("\"timezone_offset_minutes\"") {
             s.timezone_offset_minutes = s.timezone_offset_hours * 60;
+        }
+        // Preserve previously chosen custom file when upgrading to SoundPreset.
+        if !raw.contains("\"selected_sound\"") && s.adhan_audio_path.is_some() {
+            s.selected_sound = SoundPreset::Custom;
         }
         Some(s)
     }

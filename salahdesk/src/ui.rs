@@ -32,6 +32,7 @@ pub enum TextFieldId {
     AccentHex,
     BgHex,
     BorderHex,
+    SoundUrl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,12 +124,21 @@ pub enum ControlAction {
     SetLeadTime(i32),
     DragToastDuration,
     TogglePlayAdhan,
+    SelectSoundPreset(u8),
     BrowseAdhanAudio,
+    DownloadSoundUrl,
     TestAdhanAudio,
+    StopAudioPreview,
     ClearAdhanAudio,
     DragAdhanVolume,
     ToggleQuietHours,
     TogglePrayerAlert(usize),
+
+    // Onboarding
+    OpenTutorial,
+    OnboardingNext,
+    OnboardingBack,
+    OnboardingDismiss,
 
     // Advanced
     ToggleHwAccel,
@@ -154,7 +164,7 @@ pub struct SearchItem {
     pub keywords: &'static str,
 }
 
-pub const SEARCH_INDEX: [SearchItem; 50] = [
+pub const SEARCH_INDEX: [SearchItem; 52] = [
     SearchItem { page: PageId::General, id: "gen-startup", title: "Launch at Windows startup", section: "Startup", keywords: "boot auto login run" },
     SearchItem { page: PageId::General, id: "gen-clock", title: "Time format", section: "Regional & Time", keywords: "12h 24h clock am pm" },
     SearchItem { page: PageId::General, id: "gen-sec", title: "Show seconds in countdown", section: "Regional & Time", keywords: "seconds timer live" },
@@ -206,9 +216,11 @@ pub const SEARCH_INDEX: [SearchItem; 50] = [
     SearchItem { page: PageId::DesktopMode, id: "dm-snap", title: "Snap to grid and edges", section: "Positioning", keywords: "dock magnetic grid" },
     SearchItem { page: PageId::DesktopMode, id: "dm-lock", title: "Lock widget position", section: "Positioning", keywords: "freeze drag" },
 
-    SearchItem { page: PageId::Notifications, id: "not-adhan-file", title: "Adhan audio file", section: "Alerts & Sound", keywords: "mp3 wav audio browse chime allahu akbar adhan" },
+    SearchItem { page: PageId::Notifications, id: "not-adhan-file", title: "Built-in & custom sound", section: "Alerts & Sound", keywords: "mp3 wav adhan chime bell gong ping browse default allahu akbar" },
+    SearchItem { page: PageId::Notifications, id: "not-adhan-url", title: "Add sound from web URL", section: "Alerts & Sound", keywords: "url link download web custom mp3 wav" },
     SearchItem { page: PageId::Notifications, id: "not-vol", title: "Audio volume", section: "Alerts & Sound", keywords: "sound volume adhan level" },
 
+    SearchItem { page: PageId::Advanced, id: "adv-tour", title: "Welcome tutorial", section: "Performance & Memory", keywords: "onboarding guide walkthrough tour intro help" },
     SearchItem { page: PageId::Advanced, id: "adv-trim", title: "Auto-trim idle working set", section: "Performance & Memory", keywords: "ram memory empty working set" },
     SearchItem { page: PageId::Advanced, id: "adv-port", title: "Portable configuration", section: "Storage & Data", keywords: "json appdata exe" },
 ];

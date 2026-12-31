@@ -4,8 +4,9 @@ use crate::prayer::{
 };
 use crate::settings::{
     hsv_to_rgb, parse_hex_rgb, rgb_to_hex, rgb_to_hsv, AsrMethod, BackdropMaterial, ClockFormat,
-    DensityMode, FontWeightOpt, GlassBlurPreset, PageId, Settings, SurfaceStyle, WidgetLayout,
-    ACCENT_SWATCHES, BG_SWATCHES, BORDER_SWATCHES, CITY_PRESETS, FONT_FAMILIES, LANGUAGES,
+    DensityMode, FontWeightOpt, GlassBlurPreset, PageId, Settings, SoundPreset, SurfaceStyle,
+    WidgetLayout, ACCENT_SWATCHES, BG_SWATCHES, BORDER_SWATCHES, CITY_PRESETS, FONT_FAMILIES,
+    LANGUAGES,
 };
 use crate::ui::{ControlAction, HitRegion, RectF, TextFieldId, SEARCH_INDEX};
 use windows::core::{w, Interface, Result, PCWSTR};
@@ -115,6 +116,10 @@ pub struct AppState {
     pub maximized: bool,
     pub tz_is_dst: bool,
     pub last_adhan_key: Option<(u16, u16, u16, usize)>,
+    pub sound_url: String,
+    pub url_downloading: bool,
+    pub onboarding_open: bool,
+    pub onboarding_step: usize,
 }
 
 impl AppState {
@@ -122,6 +127,7 @@ impl AppState {
         let accent_hex = rgb_to_hex(settings.accent_rgb);
         let bg_hex = rgb_to_hex(settings.widget_bg_rgb);
         let border_hex = rgb_to_hex(settings.widget_border_rgb);
+        let onboarding_open = !settings.onboarding_completed;
         Self {
             settings,
             history: vec![PageId::General],
@@ -142,6 +148,10 @@ impl AppState {
             maximized: false,
             tz_is_dst: false,
             last_adhan_key: None,
+            sound_url: String::new(),
+            url_downloading: false,
+            onboarding_open,
+            onboarding_step: 0,
         }
     }
 
@@ -157,6 +167,7 @@ impl AppState {
             TextFieldId::AccentHex => Some(&mut self.accent_hex),
             TextFieldId::BgHex => Some(&mut self.bg_hex),
             TextFieldId::BorderHex => Some(&mut self.border_hex),
+            TextFieldId::SoundUrl => Some(&mut self.sound_url),
         }
     }
 
@@ -165,14 +176,14 @@ impl AppState {
             TextFieldId::AccentHex => self.accent_hex.as_str(),
             TextFieldId::BgHex => self.bg_hex.as_str(),
             TextFieldId::BorderHex => self.border_hex.as_str(),
-            TextFieldId::Search => return false,
+            TextFieldId::Search | TextFieldId::SoundUrl => return false,
         };
         if let Some(rgb) = parse_hex_rgb(raw) {
             match field {
                 TextFieldId::AccentHex => self.settings.accent_rgb = rgb,
                 TextFieldId::BgHex => self.settings.widget_bg_rgb = rgb,
                 TextFieldId::BorderHex => self.settings.widget_border_rgb = rgb,
-                TextFieldId::Search => {}
+                TextFieldId::Search | TextFieldId::SoundUrl => {}
             }
             self.settings.save();
             return true;
@@ -328,6 +339,7 @@ pub struct Renderer {
     glass_dirty: bool,
     cached_schedule: Option<(ScheduleCacheKey, Schedule)>,
     last_widget_sig: Option<u64>,
+    text_scratch: std::cell::RefCell<Vec<u16>>,
 
     // Settings UI formats (fixed clean Segoe UI)
     fmt_title: IDWriteTextFormat,
@@ -341,7 +353,6 @@ pub struct Renderer {
     fmt_small_center: IDWriteTextFormat,
     fmt_small_right: IDWriteTextFormat,
     fmt_widget_hero: IDWriteTextFormat,
-    fmt_caption_btn: IDWriteTextFormat,
     fmt_nav_icon_glyph: IDWriteTextFormat,
 
     // Dynamic widget formats (rebuilt when font family / weight / scale change)
@@ -442,7 +453,6 @@ impl Renderer {
         let fmt_small_center = make_text_fmt(&dwrite_factory, ui_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
         let fmt_small_right = make_text_fmt(&dwrite_factory, ui_fam, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?;
         let fmt_widget_hero = make_text_fmt(&dwrite_factory, ui_fam, 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
-        let fmt_caption_btn = make_text_fmt(&dwrite_factory, ui_fam, 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
         let fmt_nav_icon_glyph = make_text_fmt(&dwrite_factory, ui_fam, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
 
         let w_fam = FONT_FAMILIES[settings.font_family_index % FONT_FAMILIES.len()];
@@ -473,6 +483,7 @@ impl Renderer {
             glass_dirty: true,
             cached_schedule: None,
             last_widget_sig: None,
+            text_scratch: std::cell::RefCell::new(Vec::with_capacity(64)),
             fmt_title,
             fmt_page_heading,
             fmt_section,
@@ -484,7 +495,6 @@ impl Renderer {
             fmt_small_center,
             fmt_small_right,
             fmt_widget_hero,
-            fmt_caption_btn,
             fmt_nav_icon_glyph,
             widget_fmt_key,
             fmt_w_city,
@@ -753,7 +763,9 @@ impl Renderer {
     }
 
     unsafe fn draw_text(&self, text: &str, r: RectF, fmt: &IDWriteTextFormat, color: D2D1_COLOR_F) {
-        let wide = to_wide(text);
+        let mut wide = self.text_scratch.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
         self.brush.SetColor(&color);
         self.rt.DrawText(
             &wide,
@@ -1472,12 +1484,12 @@ impl Renderer {
     unsafe fn draw_card_frame(&self, state: &AppState, rect: RectF, row_heights: &[f32]) {
         let r = state.settings.card_radius();
         let card_bg = match state.settings.backdrop_material {
-            BackdropMaterial::Acrylic => rgba(44, 44, 48, 0.90),
-            BackdropMaterial::Solid => rgba(42, 42, 45, 1.0),
-            BackdropMaterial::Mica => rgba(44, 44, 47, 1.0),
+            BackdropMaterial::Acrylic => rgba(41, 41, 43, 0.94),
+            BackdropMaterial::Solid => rgba(41, 41, 43, 1.0),
+            BackdropMaterial::Mica => rgba(41, 41, 43, 1.0),
         };
         self.fill_round(rect, r, card_bg);
-        self.stroke_round(rect, r, 1.0, rgba(255, 255, 255, 0.08));
+        self.stroke_round(rect, r, 1.0, rgba(255, 255, 255, 0.065));
         let mut y = rect.y;
         for (i, h) in row_heights.iter().enumerate() {
             y += *h;
@@ -1577,14 +1589,14 @@ impl Renderer {
 
         let [ar, ag, ab] = state.settings.accent_rgb;
         let bg = match state.settings.backdrop_material {
-            BackdropMaterial::Acrylic => rgba(29, 29, 32, 1.0),
-            BackdropMaterial::Solid => rgba(30, 30, 32, 1.0),
+            BackdropMaterial::Acrylic => rgba(30, 30, 32, 1.0),
+            BackdropMaterial::Solid => rgba(31, 31, 33, 1.0),
             BackdropMaterial::Mica => rgba(31, 31, 33, 1.0),
         };
         let chrome_bg = match state.settings.backdrop_material {
-            BackdropMaterial::Acrylic => rgba(36, 36, 39, 1.0),
-            BackdropMaterial::Solid => rgba(36, 36, 38, 1.0),
-            BackdropMaterial::Mica => rgba(37, 37, 39, 1.0),
+            BackdropMaterial::Acrylic => rgba(22, 22, 24, 1.0),
+            BackdropMaterial::Solid => rgba(22, 22, 23, 1.0),
+            BackdropMaterial::Mica => rgba(22, 22, 23, 1.0),
         };
 
         self.rt.BeginDraw();
@@ -1665,14 +1677,38 @@ impl Renderer {
         if cls_r.contains(state.hover_pos.0, state.hover_pos.1) {
             self.fill_rect(cls_r, rgba(196, 43, 28, 1.0));
         }
-        self.draw_text("\u{2014}", min_r, &self.fmt_caption_btn, rgba(212, 212, 218, 1.0));
-        self.draw_text(
-            if state.maximized { "\u{29C9}" } else { "\u{25A1}" },
-            max_r,
-            &self.fmt_caption_btn,
-            rgba(212, 212, 218, 1.0),
+        // Crisp pixel-snapped vector window caption buttons (matching Windows 11 / Searchify v1.3)
+        let cy = TITLEBAR_H * 0.5;
+        let min_cx = min_r.x + min_r.w * 0.5;
+        self.draw_line(
+            (min_cx - 5.0).round(),
+            cy.round() + 0.5,
+            (min_cx + 5.0).round(),
+            cy.round() + 0.5,
+            1.0,
+            rgba(222, 222, 226, 1.0),
         );
-        self.draw_text("\u{2715}", cls_r, &self.fmt_caption_btn, rgba(232, 232, 236, 1.0));
+
+        let max_cx = max_r.x + max_r.w * 0.5;
+        if state.maximized {
+            // Restore icon: back square offset up-right, front square solid-backed
+            let bx = (max_cx - 3.0).round() + 0.5;
+            let by = (cy - 5.5).round() + 0.5;
+            self.stroke_round(RectF::new(bx, by, 8.0, 8.0), 0.5, 1.0, rgba(222, 222, 226, 1.0));
+            let fx = (max_cx - 5.0).round() + 0.5;
+            let fy = (cy - 3.5).round() + 0.5;
+            self.fill_rect(RectF::new(fx, fy, 8.0, 8.0), chrome_bg);
+            self.stroke_round(RectF::new(fx, fy, 8.0, 8.0), 0.5, 1.0, rgba(222, 222, 226, 1.0));
+        } else {
+            let rx = (max_cx - 5.0).round() + 0.5;
+            let ry = (cy - 5.0).round() + 0.5;
+            self.stroke_round(RectF::new(rx, ry, 10.0, 10.0), 0.5, 1.0, rgba(222, 222, 226, 1.0));
+        }
+
+        let cls_cx = cls_r.x + cls_r.w * 0.5;
+        let cls_col = rgba(236, 236, 240, 1.0);
+        self.draw_line(cls_cx - 4.8, cy - 4.8, cls_cx + 4.8, cy + 4.8, 1.15, cls_col);
+        self.draw_line(cls_cx + 4.8, cy - 4.8, cls_cx - 4.8, cy + 4.8, 1.15, cls_col);
 
         state.hits.push(HitRegion { rect: min_r, action: ControlAction::MinimizeWindow, cursor_ibeam: false });
         state.hits.push(HitRegion { rect: max_r, action: ControlAction::MaximizeWindow, cursor_ibeam: false });
@@ -1728,6 +1764,26 @@ impl Renderer {
                     rgba(255, 255, 255, 0.10)
                 },
             );
+            let search_icon_col = rgba(138, 138, 146, 1.0);
+            self.brush.SetColor(&search_icon_col);
+            self.rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: search_r.x + 14.5, y: search_r.y + 14.0 },
+                    radiusX: 4.3,
+                    radiusY: 4.3,
+                },
+                &self.brush,
+                1.2,
+                None,
+            );
+            self.draw_line(
+                search_r.x + 17.8,
+                search_r.y + 17.3,
+                search_r.x + 21.0,
+                search_r.y + 20.5,
+                1.2,
+                search_icon_col,
+            );
             let display_query = if state.search_query.is_empty() && !search_focused {
                 "Search settings".to_string()
             } else if search_focused {
@@ -1737,7 +1793,7 @@ impl Renderer {
             };
             self.draw_text(
                 &display_query,
-                RectF::new(search_r.x + 10.0, search_r.y, search_r.w - 38.0, search_r.h),
+                RectF::new(search_r.x + 28.0, search_r.y, search_r.w - 52.0, search_r.h),
                 &self.fmt_small,
                 if state.search_query.is_empty() && !search_focused {
                     rgba(128, 128, 136, 1.0)
@@ -2266,10 +2322,17 @@ impl Renderer {
             PageId::Notifications => {
                 self.draw_section_heading(col_x, y, col_w, "Alerts & Sound");
                 y += 26.0;
-                let c1 = RectF::new(col_x, y, col_w, row_h * 7.0);
-                self.draw_card_uniform(state, c1, 7, row_h);
-                self.draw_toggle_row(state, c1.x, y, col_w, row_h, "not-enabled", "Enable prayer reminders", "Show alerts and trigger audio when scheduled prayer times arrive.", state.settings.notifications_enabled, ControlAction::ToggleNotifications);
-                let r1 = RectF::new(c1.x, y + row_h, col_w, row_h);
+                let preset_h = 74.0;
+                let heights = [row_h, row_h, row_h, row_h, preset_h, row_h, row_h, row_h, row_h];
+                let total_h: f32 = heights.iter().sum();
+                let c1 = RectF::new(col_x, y, col_w, total_h);
+                self.draw_card_frame(state, c1, &heights);
+
+                let mut cy = y;
+                self.draw_toggle_row(state, c1.x, cy, col_w, row_h, "not-enabled", "Enable prayer reminders", "Show alerts and trigger audio when scheduled prayer times arrive.", state.settings.notifications_enabled, ControlAction::ToggleNotifications);
+                cy += row_h;
+
+                let r1 = RectF::new(c1.x, cy, col_w, row_h);
                 self.draw_row_labels(state, r1, "not-lead", "Reminder lead time", "Advance notice sent before the scheduled prayer time.", 280.0);
                 self.draw_segmented(state, r1.right() - 16.0, r1.y + row_h * 0.5, &[
                     ("0m", state.settings.lead_time_minutes == 0, ControlAction::SetLeadTime(0)),
@@ -2278,32 +2341,117 @@ impl Renderer {
                     ("15m", state.settings.lead_time_minutes == 15, ControlAction::SetLeadTime(15)),
                     ("30m", state.settings.lead_time_minutes == 30, ControlAction::SetLeadTime(30)),
                 ]);
-                let r2 = RectF::new(c1.x, y + row_h * 2.0, col_w, row_h);
+                cy += row_h;
+
+                let r2 = RectF::new(c1.x, cy, col_w, row_h);
                 self.draw_row_labels(state, r2, "not-dur", "Banner duration", "Seconds before the notification banner auto-dismisses.", 220.0);
                 let d_lbl = format!("{}s", state.settings.toast_duration_seconds);
                 self.draw_slider(state, r2.right() - 210.0, r2.y + row_h * 0.5, 140.0, state.settings.toast_duration_seconds, 3, 20, &d_lbl, ControlAction::DragToastDuration);
-                self.draw_toggle_row(state, c1.x, y + row_h * 3.0, col_w, row_h, "not-adhan", "Play adhan audio chime", "Play your chosen Adhan recording (or adhan.wav/mp3 beside the exe).", state.settings.play_adhan_audio, ControlAction::TogglePlayAdhan);
+                cy += row_h;
 
-                let rf = RectF::new(c1.x, y + row_h * 4.0, col_w, row_h);
-                let audio_desc = if let Some(ref p) = state.settings.adhan_audio_path {
-                    let fname = std::path::Path::new(p)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(p.as_str());
-                    format!("Selected: {}", fname)
-                } else {
-                    "Pick any .mp3 / .wav (e.g. \"Allahu Akbar\"), or drop adhan.wav beside exe.".to_string()
+                self.draw_toggle_row(state, c1.x, cy, col_w, row_h, "not-adhan", "Play prayer sound", "Embedded Adhan MP3 is ready by default, plus built-in chimes.", state.settings.play_adhan_audio, ControlAction::TogglePlayAdhan);
+                cy += row_h;
+
+                // Built-in sound library selector + preview row
+                let rp = RectF::new(c1.x, cy, col_w, preset_h);
+                if state.highlight_id == Some("not-adhan-file") {
+                    self.fill_rect(rp, rgba(ar, ag, ab, 0.18));
+                }
+                let sound_sub = match state.settings.selected_sound {
+                    SoundPreset::DefaultAdhan => "Embedded Adhan MP3 (Allahu Akbar) — works offline".to_string(),
+                    SoundPreset::Custom => state
+                        .settings
+                        .adhan_audio_path
+                        .as_deref()
+                        .and_then(|p| std::path::Path::new(p).file_name().and_then(|n| n.to_str()))
+                        .map(|n| format!("Custom file: {}", n))
+                        .unwrap_or_else(|| "Pick a local file or paste a web URL below".to_string()),
+                    other => format!("Built-in synthesized chime: {}", other.label()),
                 };
-                self.draw_row_labels(state, rf, "not-adhan-file", "Adhan audio file", &audio_desc, 224.0);
-                self.draw_button(state, RectF::new(rf.right() - 214.0, rf.y + row_h * 0.5 - 14.0, 76.0, 28.0), "Browse\u{2026}", false, ControlAction::BrowseAdhanAudio);
-                self.draw_button(state, RectF::new(rf.right() - 130.0, rf.y + row_h * 0.5 - 14.0, 54.0, 28.0), "Test", false, ControlAction::TestAdhanAudio);
-                self.draw_button(state, RectF::new(rf.right() - 68.0, rf.y + row_h * 0.5 - 14.0, 52.0, 28.0), "Clear", false, ControlAction::ClearAdhanAudio);
+                self.draw_text("Sound preset", RectF::new(rp.x + 16.0, rp.y + 8.0, 260.0, 18.0), &self.fmt_body, rgba(242, 242, 244, 1.0));
+                self.draw_text(&sound_sub, RectF::new(rp.x + 16.0, rp.y + 24.0, col_w - 170.0, 16.0), &self.fmt_small, rgba(154, 154, 162, 1.0));
+                self.draw_button(state, RectF::new(rp.right() - 144.0, rp.y + 10.0, 68.0, 26.0), "Preview", false, ControlAction::TestAdhanAudio);
+                self.draw_button(state, RectF::new(rp.right() - 68.0, rp.y + 10.0, 52.0, 26.0), "Stop", false, ControlAction::StopAudioPreview);
 
-                let r4 = RectF::new(c1.x, y + row_h * 5.0, col_w, row_h);
+                let btn_y = rp.y + 42.0;
+                let mut bx = rp.x + 16.0;
+                let labels = [
+                    ("Adhan", 0u8, 60.0),
+                    ("Soft Bell", 1u8, 72.0),
+                    ("Warm Gong", 2u8, 84.0),
+                    ("Twin Chime", 3u8, 84.0),
+                    ("Ping", 4u8, 52.0),
+                    ("Custom", 5u8, 64.0),
+                ];
+                let ctrl_r = state.settings.control_radius();
+                for (lbl, code, bw) in labels {
+                    let br_r = RectF::new(bx, btn_y, bw, 24.0);
+                    let active = state.settings.selected_sound.to_code() == code;
+                    let hov = br_r.contains(state.hover_pos.0, state.hover_pos.1);
+                    if active {
+                        self.fill_round(br_r, ctrl_r, rgba(ar, ag, ab, 1.0));
+                    } else {
+                        self.fill_round(br_r, ctrl_r, rgba(255, 255, 255, if hov { 0.11 } else { 0.06 }));
+                        self.stroke_round(br_r, ctrl_r, 1.0, rgba(255, 255, 255, 0.10));
+                    }
+                    self.draw_text(lbl, br_r, &self.fmt_small_center, if active { rgba(255, 255, 255, 1.0) } else { rgba(218, 218, 224, 1.0) });
+                    state.hits.push(HitRegion {
+                        rect: br_r,
+                        action: ControlAction::SelectSoundPreset(code),
+                        cursor_ibeam: false,
+                    });
+                    bx += bw + 6.0;
+                }
+                cy += preset_h;
+
+                // Browse local audio file row
+                let rf = RectF::new(c1.x, cy, col_w, row_h);
+                self.draw_row_labels(state, rf, "not-adhan-local", "Custom local audio", "Choose any .mp3, .wav, or .m4a file from your computer.", 180.0);
+                self.draw_button(state, RectF::new(rf.right() - 154.0, rf.y + row_h * 0.5 - 14.0, 82.0, 28.0), "Browse\u{2026}", false, ControlAction::BrowseAdhanAudio);
+                self.draw_button(state, RectF::new(rf.right() - 66.0, rf.y + row_h * 0.5 - 14.0, 50.0, 28.0), "Clear", false, ControlAction::ClearAdhanAudio);
+                cy += row_h;
+
+                // Add sound from Web URL row
+                let ru = RectF::new(c1.x, cy, col_w, row_h);
+                if state.highlight_id == Some("not-adhan-url") {
+                    self.fill_rect(ru, rgba(ar, ag, ab, 0.18));
+                }
+                self.draw_text("Web audio URL", RectF::new(ru.x + 16.0, ru.y + 11.0, 140.0, 18.0), &self.fmt_body, rgba(242, 242, 244, 1.0));
+                self.draw_text("Direct https:// link to .mp3 or .wav", RectF::new(ru.x + 16.0, ru.y + 30.0, 210.0, 16.0), &self.fmt_small, rgba(154, 154, 162, 1.0));
+
+                let url_focused = state.focused_field.as_ref() == Some(&TextFieldId::SoundUrl);
+                let url_box = RectF::new(ru.right() - 360.0, ru.y + row_h * 0.5 - 14.0, 248.0, 28.0);
+                self.fill_round(url_box, ctrl_r, rgba(20, 20, 22, 1.0));
+                self.stroke_round(url_box, ctrl_r, 1.0, if url_focused { rgba(ar, ag, ab, 1.0) } else { rgba(255, 255, 255, 0.12) });
+                let url_disp = if state.sound_url.is_empty() && !url_focused {
+                    "https://example.com/adhan.mp3".to_string()
+                } else if url_focused {
+                    format!("{}|", state.sound_url)
+                } else {
+                    state.sound_url.clone()
+                };
+                self.draw_text(
+                    &url_disp,
+                    RectF::new(url_box.x + 8.0, url_box.y, url_box.w - 16.0, url_box.h),
+                    &self.fmt_small,
+                    if state.sound_url.is_empty() && !url_focused { rgba(120, 120, 128, 1.0) } else { rgba(242, 242, 244, 1.0) },
+                );
+                state.hits.push(HitRegion {
+                    rect: url_box,
+                    action: ControlAction::FocusField(TextFieldId::SoundUrl),
+                    cursor_ibeam: true,
+                });
+                let dl_lbl = if state.url_downloading { "Saving\u{2026}" } else { "Download" };
+                self.draw_button(state, RectF::new(ru.right() - 104.0, ru.y + row_h * 0.5 - 14.0, 88.0, 28.0), dl_lbl, false, ControlAction::DownloadSoundUrl);
+                cy += row_h;
+
+                let r4 = RectF::new(c1.x, cy, col_w, row_h);
                 self.draw_row_labels(state, r4, "not-vol", "Audio volume", "Independent volume for salahdesk reminder audio.", 220.0);
                 let v_lbl = format!("{}%", state.settings.adhan_volume);
                 self.draw_slider(state, r4.right() - 210.0, r4.y + row_h * 0.5, 140.0, state.settings.adhan_volume, 10, 100, &v_lbl, ControlAction::DragAdhanVolume);
-                self.draw_toggle_row(state, c1.x, y + row_h * 6.0, col_w, row_h, "not-quiet", "Quiet hours", "Silence audio alerts during overnight Do Not Disturb hours.", state.settings.quiet_hours_enabled, ControlAction::ToggleQuietHours);
+                cy += row_h;
+
+                self.draw_toggle_row(state, c1.x, cy, col_w, row_h, "not-quiet", "Quiet hours", "Silence audio alerts during overnight Do Not Disturb hours.", state.settings.quiet_hours_enabled, ControlAction::ToggleQuietHours);
                 y += c1.h + 22.0;
 
                 self.draw_section_heading(col_x, y, col_w, "Prayer Alerts");
@@ -2329,14 +2477,17 @@ impl Renderer {
             PageId::Advanced => {
                 self.draw_section_heading(col_x, y, col_w, "Performance & Memory");
                 y += 26.0;
-                let c1 = RectF::new(col_x, y, col_w, row_h * 4.0);
-                self.draw_card_uniform(state, c1, 4, row_h);
+                let c1 = RectF::new(col_x, y, col_w, row_h * 5.0);
+                self.draw_card_uniform(state, c1, 5, row_h);
                 self.draw_toggle_row(state, c1.x, y, col_w, row_h, "adv-hw", "Hardware acceleration", "Prefer GPU-accelerated Direct2D rendering and crisp DirectWrite text.", state.settings.hardware_acceleration, ControlAction::ToggleHwAccel);
                 self.draw_toggle_row(state, c1.x, y + row_h, col_w, row_h, "adv-dwm", "DWM rounded window frame", "Use native Windows 11 rounded corners via DwmSetWindowAttribute.", state.settings.dwm_rounded_corners, ControlAction::ToggleDwmCorners);
-                self.draw_toggle_row(state, c1.x, y + row_h * 2.0, col_w, row_h, "adv-trim", "Auto-trim idle working set", "Call EmptyWorkingSet on idle ticks to keep idle RAM under 1 MB.", state.settings.trim_memory_idle, ControlAction::ToggleTrimMemory);
+                self.draw_toggle_row(state, c1.x, y + row_h * 2.0, col_w, row_h, "adv-trim", "Auto-trim idle working set", "Trim working set after paints and idle ticks for minimal RAM usage.", state.settings.trim_memory_idle, ControlAction::ToggleTrimMemory);
                 let r3 = RectF::new(c1.x, y + row_h * 3.0, col_w, row_h);
                 self.draw_row_labels(state, r3, "adv-trimnow", "Trim memory now", "Release unused working set pages immediately.", 150.0);
                 self.draw_button(state, RectF::new(r3.right() - 140.0, r3.y + row_h * 0.5 - 14.0, 124.0, 28.0), "Trim RAM now", false, ControlAction::TrimMemoryNow);
+                let r4 = RectF::new(c1.x, y + row_h * 4.0, col_w, row_h);
+                self.draw_row_labels(state, r4, "adv-tour", "Welcome tutorial", "Replay the 4-step getting-started overview anytime.", 150.0);
+                self.draw_button(state, RectF::new(r4.right() - 140.0, r4.y + row_h * 0.5 - 14.0, 124.0, 28.0), "Show tutorial", false, ControlAction::OpenTutorial);
                 y += c1.h + 22.0;
 
                 self.draw_section_heading(col_x, y, col_w, "Storage & Data");
@@ -2359,6 +2510,120 @@ impl Renderer {
         }
 
         self.rt.PopAxisAlignedClip();
+
+        // 4. First-run compact 4-step onboarding modal overlay
+        if state.onboarding_open {
+            // Clear underlying hits so clicks never leak through the modal scrim.
+            state.hits.clear();
+            state.hits.push(HitRegion { rect: min_r, action: ControlAction::MinimizeWindow, cursor_ibeam: false });
+            state.hits.push(HitRegion { rect: max_r, action: ControlAction::MaximizeWindow, cursor_ibeam: false });
+            state.hits.push(HitRegion { rect: cls_r, action: ControlAction::CloseWindow, cursor_ibeam: false });
+
+            self.fill_rect(RectF::new(0.0, TITLEBAR_H, width, height - TITLEBAR_H), rgba(0, 0, 0, 0.62));
+            let mw = 480.0f32.min(width - 48.0);
+            let mh = 310.0f32.min(height - TITLEBAR_H - 40.0);
+            let mx = (width - mw) * 0.5;
+            let my = TITLEBAR_H + ((height - TITLEBAR_H) - mh) * 0.5;
+            let modal = RectF::new(mx, my, mw, mh);
+
+            self.fill_round(modal, 12.0, rgba(34, 34, 37, 1.0));
+            self.stroke_round(modal, 12.0, 1.0, rgba(255, 255, 255, 0.12));
+
+            let step = state.onboarding_step.min(3);
+            let (badge_rgb, heading, body, tip) = match step {
+                0 => (
+                    (ar, ag, ab),
+                    "Welcome to salahdesk",
+                    "A lightweight, native Windows prayer timer pinned to your desktop layer so pressing Win+D keeps your schedule visible without staying on top of apps.",
+                    "Tip: Drag the widget anywhere, right-click for quick actions, or double-click to open Settings.",
+                ),
+                1 => (
+                    (14, 165, 233),
+                    "Location & Automatic Time",
+                    "Choose from 14 city presets and 12 calculation methods (MWL, ISNA, Makkah, Egypt, Diyanet, and more). Windows timezone and DST stay synced automatically.",
+                    "Tip: Fine-tune individual prayer offsets or switch to manual UTC offsets inside Location.",
+                ),
+                2 => (
+                    (139, 92, 246),
+                    "Theme & Liquid Glass",
+                    "Personalize your widget with Searchify-inspired dark surfaces, 12 accent colors, vertical/horizontal/compact layouts, and optional wallpaper-refracted Liquid Glass.",
+                    "Tip: Liquid Glass caches one optical bitmap for near-zero idle GPU and minimal RAM usage.",
+                ),
+                _ => (
+                    (16, 185, 129),
+                    "Adhan Audio Ready Out of the Box",
+                    "Your classic default Adhan MP3 is embedded right inside salahdesk—plus 4 built-in chimes, local .mp3/.wav browsing, and direct web URL downloads.",
+                    "Tip: Head to Notifications anytime to preview sounds, adjust volume, or set quiet hours.",
+                ),
+            };
+
+            let badge = RectF::new(mx + 26.0, my + 24.0, 36.0, 36.0);
+            self.fill_round(badge, 9.0, rgba(badge_rgb.0, badge_rgb.1, badge_rgb.2, 0.20));
+            self.stroke_round(badge, 9.0, 1.0, rgba(badge_rgb.0, badge_rgb.1, badge_rgb.2, 0.50));
+            self.draw_text(
+                &format!("{}", step + 1),
+                badge,
+                &self.fmt_body_center,
+                rgba(255, 255, 255, 1.0),
+            );
+            self.draw_text(
+                &format!("Step {} of 4", step + 1),
+                RectF::new(mx + 74.0, my + 24.0, mw - 100.0, 16.0),
+                &self.fmt_small,
+                rgba(156, 156, 166, 1.0),
+            );
+            self.draw_text(
+                heading,
+                RectF::new(mx + 74.0, my + 39.0, mw - 100.0, 26.0),
+                &self.fmt_page_heading,
+                rgba(246, 246, 248, 1.0),
+            );
+
+            self.draw_line(mx + 26.0, my + 78.0, modal.right() - 26.0, my + 78.0, 1.0, rgba(255, 255, 255, 0.06));
+            self.draw_text(
+                body,
+                RectF::new(mx + 26.0, my + 96.0, mw - 52.0, 82.0),
+                &self.fmt_desc,
+                rgba(222, 222, 228, 1.0),
+            );
+            let tip_box = RectF::new(mx + 26.0, my + 184.0, mw - 52.0, 44.0);
+            self.fill_round(tip_box, 7.0, rgba(255, 255, 255, 0.04));
+            self.stroke_round(tip_box, 7.0, 1.0, rgba(255, 255, 255, 0.06));
+            self.draw_text(
+                tip,
+                RectF::new(tip_box.x + 12.0, tip_box.y + 8.0, tip_box.w - 24.0, tip_box.h - 14.0),
+                &self.fmt_desc,
+                rgba(164, 164, 174, 1.0),
+            );
+
+            // Step indicator dots
+            for i in 0..4 {
+                let dx = modal.x + mw * 0.5 - 24.0 + i as f32 * 16.0;
+                let dy = modal.bottom() - 62.0;
+                let dot_col = if i == step { rgba(ar, ag, ab, 1.0) } else { rgba(255, 255, 255, 0.18) };
+                self.fill_round(RectF::new(dx, dy, if i == step { 14.0 } else { 6.0 }, 6.0), 3.0, dot_col);
+            }
+
+            self.draw_line(mx + 1.0, modal.bottom() - 50.0, modal.right() - 1.0, modal.bottom() - 50.0, 1.0, rgba(255, 255, 255, 0.06));
+            self.draw_button(state, RectF::new(mx + 20.0, modal.bottom() - 39.0, 68.0, 28.0), "Skip", false, ControlAction::OnboardingDismiss);
+            if step > 0 {
+                self.draw_button(state, RectF::new(modal.right() - 196.0, modal.bottom() - 39.0, 74.0, 28.0), "Back", false, ControlAction::OnboardingBack);
+            }
+            let next_btn = RectF::new(modal.right() - 114.0, modal.bottom() - 39.0, 94.0, 28.0);
+            let next_hov = next_btn.contains(state.hover_pos.0, state.hover_pos.1);
+            self.fill_round(next_btn, state.settings.control_radius(), rgba(ar, ag, ab, if next_hov { 0.90 } else { 1.0 }));
+            self.draw_text(
+                if step == 3 { "Get Started" } else { "Next" },
+                next_btn,
+                &self.fmt_body_center,
+                rgba(255, 255, 255, 1.0),
+            );
+            state.hits.push(HitRegion {
+                rect: next_btn,
+                action: if step == 3 { ControlAction::OnboardingDismiss } else { ControlAction::OnboardingNext },
+                cursor_ibeam: false,
+            });
+        }
 
         if let Some((msg, _)) = &state.toast {
             let tw = (msg.len() as f32 * 6.8 + 36.0).clamp(180.0, 440.0);

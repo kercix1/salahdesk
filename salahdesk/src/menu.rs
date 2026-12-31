@@ -1,8 +1,7 @@
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -17,16 +16,14 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+    DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -130,23 +127,8 @@ unsafe fn draw_menu(st: &MenuState) {
     let [br, bg, bb] = st.bg_rgb;
 
     st.rt.BeginDraw();
-    st.rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
-
-    // Translucent dark grey card surface (matches active theme)
-    let outer = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: 0.5,
-            top: 0.5,
-            right: w - 0.5,
-            bottom: h - 0.5,
-        },
-        radiusX: rad,
-        radiusY: rad,
-    };
-    st.brush.SetColor(&rgba(br, bg, bb, 0.94));
-    st.rt.FillRoundedRectangle(&outer, &st.brush);
-    st.brush.SetColor(&rgba(255, 255, 255, 0.12));
-    st.rt.DrawRoundedRectangle(&outer, &st.brush, 1.0, None);
+    // Fill edge-to-edge so native Windows 11 DWMWCP_ROUND clips corners cleanly with zero double border.
+    st.rt.Clear(Some(&rgba(br, bg, bb, 1.0)));
 
     for (idx, (_, label, checked, sep, danger, y, ih)) in st.items.iter().enumerate() {
         if *sep {
@@ -363,6 +345,7 @@ pub unsafe fn show_themed_menu(
     accent_rgb: [u8; 3],
     bg_rgb: [u8; 3],
     corner_radius: i32,
+    from_tray: bool,
 ) -> Option<usize> {
     let pad_y = 6.0f32;
     let item_h = 32.0f32;
@@ -378,11 +361,11 @@ pub unsafe fn show_themed_menu(
     }
     let height_l = y + pad_y;
 
-    // Slight dark grey base derived from active widget surface so menu blends seamlessly
+    // Match Searchify matte dark grey surface subtly derived from active widget surface
     let menu_bg = [
-        bg_rgb[0].clamp(24, 52),
-        bg_rgb[1].clamp(24, 52),
-        bg_rgb[2].clamp(26, 56),
+        bg_rgb[0].clamp(28, 42),
+        bg_rgb[1].clamp(28, 42),
+        bg_rgb[2].clamp(30, 44),
     ];
 
     // Create off-screen first so we can query exact monitor DPI before placing
@@ -413,21 +396,34 @@ pub unsafe fn show_themed_menu(
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    let (mut px, mut py) = (cursor.x, cursor.y - h_px);
+    let cursor_gap = (12.0 * scale).round() as i32;
+    let (mut px, mut py) = (cursor.x + cursor_gap, cursor.y + cursor_gap);
     if GetMonitorInfoW(hmon, &mut mi).as_bool() {
         let work = mi.rcWork;
-        if px + w_px > work.right - 4 {
-            px = (work.right - w_px - 4).max(work.left + 4);
+        let pad = (8.0 * scale).round() as i32;
+        if from_tray {
+            // Keep completely clear of both the taskbar and Windows 11 tray overflow flyout.
+            px = cursor.x + cursor_gap;
+            if px + w_px > work.right - pad {
+                px = cursor.x - w_px - cursor_gap;
+            }
+            let tray_clear = (54.0 * scale).round() as i32;
+            py = if cursor.y >= work.bottom - (80.0 * scale).round() as i32 {
+                (cursor.y - h_px - tray_clear).max(work.top + pad)
+            } else {
+                cursor.y - h_px - cursor_gap
+            };
+        } else {
+            // Offset diagonally from cursor tip so the arrow never covers a menu row.
+            if px + w_px > work.right - pad {
+                px = cursor.x - w_px - cursor_gap;
+            }
+            if py + h_px > work.bottom - pad {
+                py = cursor.y - h_px - cursor_gap;
+            }
         }
-        if px < work.left + 4 {
-            px = work.left + 4;
-        }
-        if py < work.top + 4 {
-            py = cursor.y + 2;
-        }
-        if py + h_px > work.bottom - 4 {
-            py = (work.bottom - h_px - 4).max(work.top + 4);
-        }
+        px = px.clamp(work.left + pad, (work.right - w_px - pad).max(work.left + pad));
+        py = py.clamp(work.top + pad, (work.bottom - h_px - pad).max(work.top + pad));
     }
 
     let dark = BOOL(1);
@@ -444,31 +440,28 @@ pub unsafe fn show_themed_menu(
         &corners as *const _ as *const _,
         std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
     );
-    let backdrop: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
+    let backdrop: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_SYSTEMBACKDROP_TYPE,
         &backdrop as *const _ as *const _,
         std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
     );
-    let margins = MARGINS {
-        cxLeftWidth: -1,
-        cxRightWidth: -1,
-        cyTopHeight: -1,
-        cyBottomHeight: -1,
-    };
-    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    // Single crisp subtle dark hairline border (COLORREF = 0x00BBGGRR) matching Searchify
+    let border_col: u32 = 0x0040_3D3D;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &border_col as *const u32 as *const _,
+        std::mem::size_of::<u32>() as u32,
+    );
 
     let init_res: Result<MenuState> = (|| {
         let d2d_factory: windows::Win32::Graphics::Direct2D::ID2D1Factory =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
-        let mut rt_props = D2D1_RENDER_TARGET_PROPERTIES::default();
-        rt_props.pixelFormat = D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        };
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES::default();
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
             pixelSize: D2D_SIZE_U {
