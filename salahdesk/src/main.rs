@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod glass;
+mod menu;
 mod prayer;
 mod renderer;
 mod settings;
 mod ui;
 
+use crate::menu::MenuItem;
+use crate::prayer::calculate_schedule;
 use crate::renderer::{AppState, Renderer, CAPTION_BTN_W, TITLEBAR_H};
 use crate::settings::{
     parse_hex_rgb, rgb_to_hex, AsrMethod, BackdropMaterial, ClockFormat, DensityMode,
@@ -13,8 +17,10 @@ use crate::settings::{
 };
 use crate::ui::{ControlAction, RectF, TextFieldId};
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::path::Path;
 use std::rc::Rc;
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{w, Result, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HINSTANCE,
     HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -29,14 +35,22 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_SET_VALUE, REG_SZ,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
+};
+use windows::Win32::System::Time::{
+    GetTimeZoneInformation, TIME_ZONE_ID_DAYLIGHT, TIME_ZONE_INFORMATION,
+};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
@@ -51,29 +65,39 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW,
-    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    IsZoomed, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_HWNDPARENT, GWLP_USERDATA, GWL_EXSTYLE, HICON,
-    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_BOTTOM, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, LR_DEFAULTCOLOR,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
-    SC_MINIMIZE, SC_RESTORE, SET_WINDOW_POS_FLAGS, SM_CXDRAG, SM_CXFRAME, SM_CXPADDEDBORDER,
-    SM_CXSCREEN, SM_CYDRAG, SM_CYFRAME, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumWindows, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsZoomed, KillTimer, LoadCursorW,
+    LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_HWNDPARENT,
+    GWLP_USERDATA, GWL_EXSTYLE, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDI_APPLICATION, LR_DEFAULTCOLOR, MESSAGEBOX_STYLE, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_RESTORE, SET_WINDOW_POS_FLAGS, SIZE_MINIMIZED, SM_CXDRAG, SM_CXFRAME,
+    SM_CXPADDEDBORDER, SM_CXSCREEN, SM_CYDRAG, SM_CYFRAME, SM_CYSCREEN, SPI_SETDESKWALLPAPER,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WINDOWPOS,
+    WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-    WS_VISIBLE,
+    WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_TIMECHANGE, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
+
+#[link(name = "winmm")]
+extern "system" {
+    fn mciSendStringW(
+        lpsz_command: *const u16,
+        lpsz_return_string: *mut u16,
+        cch_return: u32,
+        hwnd_callback: *mut c_void,
+    ) -> u32;
+}
 
 const TIMER_TICK_ID: usize = 1;
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_USER_INVALIDATE_GLASS: u32 = WM_APP + 2;
 const ID_TRAY_ICON: u32 = 1;
 
 const IDM_OPEN_SETTINGS: usize = 1001;
@@ -118,6 +142,108 @@ unsafe fn trim_working_set() {
     let proc = GetCurrentProcess();
     let _ = K32EmptyWorkingSet(proc);
     let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+}
+
+unsafe fn read_windows_tz() -> (i32, bool) {
+    let mut tzi = TIME_ZONE_INFORMATION::default();
+    let res = GetTimeZoneInformation(&mut tzi);
+    let is_dst = res == TIME_ZONE_ID_DAYLIGHT;
+    let bias_min = tzi.Bias + if is_dst { tzi.DaylightBias } else { tzi.StandardBias };
+    // Windows Bias satisfies UTC = local + Bias, so UTC offset = -Bias.
+    let utc_offset_min = (-bias_min).clamp(-720, 840);
+    (utc_offset_min, is_dst)
+}
+
+unsafe fn sync_windows_timezone(ctx: &SharedCtx, show_feedback: bool) -> bool {
+    let (offset_min, is_dst) = read_windows_tz();
+    let mut changed = false;
+    {
+        let mut st = ctx.state.borrow_mut();
+        st.tz_is_dst = is_dst;
+        if st.settings.auto_timezone {
+            if st.settings.timezone_offset_minutes != offset_min {
+                st.settings.timezone_offset_minutes = offset_min;
+                st.settings.timezone_offset_hours = offset_min / 60;
+                st.settings.save();
+                changed = true;
+            }
+            if show_feedback {
+                let lbl = st.settings.format_tz_label();
+                let dst = if is_dst { "DST active" } else { "Standard time" };
+                st.show_toast(format!("Synced: {} ({})", lbl, dst));
+            }
+        }
+    }
+    changed
+}
+
+unsafe fn mci_cmd(cmd: &str) -> u32 {
+    let wcmd = wide_null(cmd);
+    mciSendStringW(wcmd.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut())
+}
+
+fn resolve_adhan_path(settings: &Settings) -> Option<String> {
+    if let Some(ref p) = settings.adhan_audio_path {
+        if !p.is_empty() && Path::new(p).exists() {
+            return Some(p.clone());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["adhan.wav", "adhan.mp3", "adhan.m4a"] {
+                let candidate = dir.join(name);
+                if candidate.exists() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn play_adhan_audio(path: Option<&str>, volume_pct: i32) {
+    let _ = mci_cmd("stop salahdesk_adhan");
+    let _ = mci_cmd("close salahdesk_adhan");
+    if let Some(p) = path {
+        let escaped = p.replace('"', "");
+        let open = format!("open \"{}\" type mpegvideo alias salahdesk_adhan", escaped);
+        if mci_cmd(&open) == 0 {
+            let vol_1000 = (volume_pct.clamp(10, 100) * 10).clamp(0, 1000);
+            let _ = mci_cmd(&format!("setaudio salahdesk_adhan volume to {}", vol_1000));
+            if mci_cmd("play salahdesk_adhan") == 0 {
+                return;
+            }
+            let _ = mci_cmd("close salahdesk_adhan");
+        }
+    }
+    // Gentle built-in Windows chime fallback if no audio file is selected or playback fails.
+    let _ = MessageBeep(MESSAGEBOX_STYLE(0x40));
+}
+
+unsafe fn browse_adhan_file(owner: HWND) -> Option<String> {
+    let mut file_buf = [0u16; 1024];
+    let filter: Vec<u16> = "Audio Files (*.mp3;*.wav;*.m4a)\0*.mp3;*.wav;*.m4a\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide_null("Select Adhan audio file");
+
+    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = PCWSTR(filter.as_ptr());
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = PWSTR(file_buf.as_mut_ptr());
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = PCWSTR(title.as_ptr());
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if GetOpenFileNameW(&mut ofn).as_bool() {
+        let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        if nul > 0 {
+            return Some(String::from_utf16_lossy(&file_buf[..nul]));
+        }
+    }
+    None
 }
 
 unsafe fn sync_startup_registry(enabled: bool) -> std::result::Result<(), String> {
@@ -340,8 +466,15 @@ unsafe fn update_widget_timer(ctx: &SharedCtx) {
     }
     let show_sec = ctx.state.borrow().settings.show_seconds;
     let settings_open = !ctx.settings_hwnd.get().0.is_null();
-    let desired = if show_sec || settings_open { 1000 } else { 15_000 };
-    if ctx.timer_interval_ms.get() != desired {
+    let desired = if show_sec || settings_open {
+        1000u32
+    } else {
+        // Align idle wakeups strictly to the top of the next minute (~1 wakeup/min).
+        let now = GetLocalTime();
+        let secs_left = (60u32.saturating_sub(now.wSecond as u32)).max(1);
+        secs_left * 1000 + 120
+    };
+    if ctx.timer_interval_ms.get() != desired || (!show_sec && !settings_open) {
         SetTimer(wh, TIMER_TICK_ID, desired, None);
         ctx.timer_interval_ms.set(desired);
     }
@@ -436,7 +569,13 @@ unsafe fn sync_widget_window(ctx: &SharedCtx, reposition: bool) {
     apply_dwm_widget(wh, &settings);
 
     let _ = ShowWindow(wh, if settings.show_widget { SW_SHOW } else { SW_HIDE });
-    let _ = InvalidateRect(wh, None, false);
+    if settings.show_widget {
+        let _ = PostMessageW(wh, WM_USER_INVALIDATE_GLASS, WPARAM(1), LPARAM(0));
+        let _ = InvalidateRect(wh, None, false);
+    } else {
+        // Release optical glass bitmap immediately while widget is hidden.
+        let _ = PostMessageW(wh, WM_USER_INVALIDATE_GLASS, WPARAM(0), LPARAM(0));
+    }
     update_widget_timer(ctx);
 }
 
@@ -530,88 +669,87 @@ unsafe fn destroy_settings_window(ctx: &Rc<SharedCtx>) {
     trim_working_set();
 }
 
-unsafe fn show_context_menu(anchor_hwnd: HWND, ctx: &Rc<SharedCtx>) {
-    let Ok(hmenu) = CreatePopupMenu() else {
-        return;
-    };
-
-    let (widget_visible, locked) = {
+unsafe fn show_context_menu(_anchor_hwnd: HWND, ctx: &Rc<SharedCtx>) {
+    let (widget_visible, locked, accent_rgb, bg_rgb, corner_radius) = {
         let st = ctx.state.borrow();
-        (st.settings.show_widget, st.settings.lock_position)
+        (
+            st.settings.show_widget,
+            st.settings.lock_position,
+            st.settings.accent_rgb,
+            st.settings.widget_bg_rgb,
+            st.settings.widget_corner_radius,
+        )
     };
 
-    let lbl_settings = wide_null("Settings...");
-    let lbl_toggle = wide_null(if widget_visible { "Hide Widget" } else { "Show Widget" });
-    let lbl_lock = wide_null("Lock Position");
-    let lbl_reset = wide_null("Reset Widget Position");
-    let lbl_exit = wide_null("Exit salahdesk");
+    let items = [
+        MenuItem::item(IDM_OPEN_SETTINGS, "Settings\u{2026}", false),
+        MenuItem::sep(),
+        MenuItem::item(
+            IDM_TOGGLE_WIDGET,
+            if widget_visible { "Hide Widget" } else { "Show Widget" },
+            false,
+        ),
+        MenuItem::item(IDM_LOCK_POSITION, "Lock Position", locked),
+        MenuItem::item(IDM_RESET_POS, "Reset Widget Position", false),
+        MenuItem::sep(),
+        MenuItem::danger(IDM_EXIT, "Exit salahdesk"),
+    ];
 
-    let _ = AppendMenuW(hmenu, MF_STRING, IDM_OPEN_SETTINGS, PCWSTR(lbl_settings.as_ptr()));
-    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(hmenu, MF_STRING, IDM_TOGGLE_WIDGET, PCWSTR(lbl_toggle.as_ptr()));
-    let _ = AppendMenuW(
-        hmenu,
-        MF_STRING | if locked { MF_CHECKED } else { MF_UNCHECKED },
-        IDM_LOCK_POSITION,
-        PCWSTR(lbl_lock.as_ptr()),
-    );
-    let _ = AppendMenuW(hmenu, MF_STRING, IDM_RESET_POS, PCWSTR(lbl_reset.as_ptr()));
-    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(hmenu, MF_STRING, IDM_EXIT, PCWSTR(lbl_exit.as_ptr()));
-
-    let _ = SetForegroundWindow(anchor_hwnd);
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-
-    let cmd = TrackPopupMenu(
-        hmenu,
-        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-        pt.x,
-        pt.y,
-        0,
-        anchor_hwnd,
-        None,
+    let chosen = menu::show_themed_menu(
+        ctx.instance,
+        pt,
+        &items,
+        accent_rgb,
+        bg_rgb,
+        corner_radius,
     );
-    let _ = DestroyMenu(hmenu);
 
-    match cmd.0 as usize {
-        IDM_OPEN_SETTINGS => open_settings_window(ctx),
-        IDM_TOGGLE_WIDGET => {
-            {
-                let mut st = ctx.state.borrow_mut();
-                st.settings.show_widget = !st.settings.show_widget;
-                st.settings.save();
+    if let Some(cmd) = chosen {
+        match cmd {
+            IDM_OPEN_SETTINGS => open_settings_window(ctx),
+            IDM_TOGGLE_WIDGET => {
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.settings.show_widget = !st.settings.show_widget;
+                    st.settings.save();
+                }
+                sync_widget_window(ctx, false);
+                let sh = ctx.settings_hwnd.get();
+                if !sh.0.is_null() {
+                    let _ = InvalidateRect(sh, None, false);
+                }
             }
-            sync_widget_window(ctx, false);
-            let sh = ctx.settings_hwnd.get();
-            if !sh.0.is_null() {
-                let _ = InvalidateRect(sh, None, false);
+            IDM_LOCK_POSITION => {
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.settings.lock_position = !st.settings.lock_position;
+                    st.settings.save();
+                }
+                let sh = ctx.settings_hwnd.get();
+                if !sh.0.is_null() {
+                    let _ = InvalidateRect(sh, None, false);
+                }
             }
+            IDM_RESET_POS => {
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.settings.widget_pos = None;
+                    st.settings.save();
+                }
+                sync_widget_window(ctx, true);
+            }
+            IDM_EXIT => {
+                ctx.state.borrow().settings.save();
+                PostQuitMessage(0);
+            }
+            _ => {}
         }
-        IDM_LOCK_POSITION => {
-            {
-                let mut st = ctx.state.borrow_mut();
-                st.settings.lock_position = !st.settings.lock_position;
-                st.settings.save();
-            }
-            let sh = ctx.settings_hwnd.get();
-            if !sh.0.is_null() {
-                let _ = InvalidateRect(sh, None, false);
-            }
-        }
-        IDM_RESET_POS => {
-            {
-                let mut st = ctx.state.borrow_mut();
-                st.settings.widget_pos = None;
-                st.settings.save();
-            }
-            sync_widget_window(ctx, true);
-        }
-        IDM_EXIT => {
-            ctx.state.borrow().settings.save();
-            PostQuitMessage(0);
-        }
-        _ => {}
+    }
+
+    if ctx.settings_hwnd.get().0.is_null() && ctx.state.borrow().settings.trim_memory_idle {
+        trim_working_set();
     }
 }
 
@@ -634,6 +772,10 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
     let mut reposition_widget = false;
     let mut should_close = false;
     let mut should_trim = false;
+    let mut sys_cmd: Option<usize> = None;
+    let mut want_browse_adhan = false;
+    let mut want_test_adhan = false;
+    let mut want_sync_tz = false;
 
     {
         let mut state = ctx.state.borrow_mut();
@@ -642,7 +784,8 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
             ControlAction::NavBack => state.go_back(),
             ControlAction::NavForward => state.go_forward(),
             ControlAction::MinimizeWindow => {
-                let _ = SendMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+                // Defer via PostMessageW after dropping RefCell borrow to prevent re-entrant WM_SIZE panic.
+                sys_cmd = Some(SC_MINIMIZE as usize);
             }
             ControlAction::MaximizeWindow => {
                 let cmd = if IsZoomed(hwnd).as_bool() {
@@ -650,7 +793,7 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
                 } else {
                     SC_MAXIMIZE
                 };
-                let _ = SendMessageW(hwnd, WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
+                sys_cmd = Some(cmd as usize);
             }
             ControlAction::CloseWindow => {
                 should_close = true;
@@ -823,10 +966,23 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
                 let city = state.settings.city_name.clone();
                 state.show_toast(format!("Location set to {}", city));
             }
+            ControlAction::ToggleAutoTimezone => {
+                state.settings.auto_timezone = !state.settings.auto_timezone;
+                if state.settings.auto_timezone {
+                    want_sync_tz = true;
+                }
+            }
+            ControlAction::SyncTimezoneNow => {
+                want_sync_tz = true;
+            }
             ControlAction::StepLatitude(d) => state.settings.latitude = (state.settings.latitude + d as f64 * 0.5).clamp(-90.0, 90.0),
             ControlAction::StepLongitude(d) => state.settings.longitude = (state.settings.longitude + d as f64 * 0.5).clamp(-180.0, 180.0),
             ControlAction::StepElevation(d) => state.settings.elevation_meters = (state.settings.elevation_meters + d * 50).clamp(0, 6000),
-            ControlAction::StepTimezone(d) => state.settings.timezone_offset_hours = (state.settings.timezone_offset_hours + d).clamp(-12, 14),
+            ControlAction::StepTimezone(d) => {
+                let next_min = (state.settings.timezone_offset_minutes + d * 30).clamp(-720, 840);
+                state.settings.timezone_offset_minutes = next_min;
+                state.settings.timezone_offset_hours = next_min / 60;
+            }
 
             // Desktop Mode
             ControlAction::ToggleWidgetVisible => state.settings.show_widget = !state.settings.show_widget,
@@ -855,6 +1011,12 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
             ControlAction::ToggleNotifications => state.settings.notifications_enabled = !state.settings.notifications_enabled,
             ControlAction::SetLeadTime(m) => state.settings.lead_time_minutes = m,
             ControlAction::TogglePlayAdhan => state.settings.play_adhan_audio = !state.settings.play_adhan_audio,
+            ControlAction::BrowseAdhanAudio => want_browse_adhan = true,
+            ControlAction::TestAdhanAudio => want_test_adhan = true,
+            ControlAction::ClearAdhanAudio => {
+                state.settings.adhan_audio_path = None;
+                state.show_toast("Cleared custom Adhan audio");
+            }
             ControlAction::ToggleQuietHours => state.settings.quiet_hours_enabled = !state.settings.quiet_hours_enabled,
             ControlAction::TogglePrayerAlert(i) => match i {
                 0 => state.settings.alerts.fajr = !state.settings.alerts.fajr,
@@ -892,6 +1054,48 @@ unsafe fn handle_settings_action(hwnd: HWND, ctx: &Rc<SharedCtx>, action: Contro
             _ => {}
         }
         state.settings.save();
+    }
+
+    if let Some(cmd) = sys_cmd {
+        let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(cmd), LPARAM(0));
+        return;
+    }
+
+    if want_sync_tz {
+        sync_windows_timezone(ctx, true);
+    }
+
+    if want_browse_adhan {
+        if let Some(picked) = browse_adhan_file(hwnd) {
+            let fname = Path::new(&picked)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("audio")
+                .to_string();
+            let mut st = ctx.state.borrow_mut();
+            st.settings.adhan_audio_path = Some(picked);
+            st.settings.play_adhan_audio = true;
+            st.settings.save();
+            st.show_toast(format!("Adhan set: {}", fname));
+        }
+    }
+
+    if want_test_adhan {
+        let (path, vol) = {
+            let st = ctx.state.borrow();
+            (resolve_adhan_path(&st.settings), st.settings.adhan_volume)
+        };
+        play_adhan_audio(path.as_deref(), vol);
+        let msg = if let Some(ref p) = path {
+            let fname = Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Adhan");
+            format!("Playing: {}", fname)
+        } else {
+            "No audio file set — played system chime".to_string()
+        };
+        ctx.state.borrow_mut().show_toast(msg);
     }
 
     if should_close {
@@ -1044,11 +1248,45 @@ unsafe extern "system" fn widget_wnd_proc(
                 st.settings.widget_pos = Some([nx, ny]);
                 st.settings.save();
             }
+            data.renderer.invalidate_glass();
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            data.renderer.invalidate_glass();
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize || wparam.0 == 0 {
+                data.renderer.invalidate_glass();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_TIMECHANGE => {
+            let _ = sync_windows_timezone(&data.ctx, false);
+            let _ = InvalidateRect(hwnd, None, false);
+            let sh = data.ctx.settings_hwnd.get();
+            if !sh.0.is_null() {
+                let _ = InvalidateRect(sh, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_USER_INVALIDATE_GLASS => {
+            if wparam.0 == 0 {
+                data.renderer.release_glass_cache();
+            } else {
+                data.renderer.invalidate_glass();
+            }
             LRESULT(0)
         }
         WM_SIZE => {
             let w_px = (lparam.0 & 0xFFFF) as u32;
             let h_px = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if wparam.0 == SIZE_MINIMIZED as usize || w_px == 0 || h_px == 0 {
+                return LRESULT(0);
+            }
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             data.ctx.widget_dpi.set(dpi);
             data.renderer.resize(w_px, h_px, dpi);
@@ -1056,16 +1294,66 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            let trim_idle = {
+            let _ = sync_windows_timezone(&data.ctx, false);
+            let now = GetLocalTime();
+            let (settings, trim_idle, trigger_audio) = {
                 let mut st = data.ctx.state.borrow_mut();
                 if let Some((msg, ttl)) = st.toast.take() {
                     if ttl > 1 {
                         st.toast = Some((msg, ttl - 1));
                     }
                 }
-                st.settings.trim_memory_idle
+                let mut fire = None;
+                if st.settings.notifications_enabled && st.settings.play_adhan_audio {
+                    let quiet_now = st.settings.quiet_hours_enabled
+                        && (now.wHour >= 22 || now.wHour < 5);
+                    if !quiet_now {
+                        let sched = calculate_schedule(
+                            &st.settings,
+                            now.wYear as i32,
+                            now.wMonth as i32,
+                            now.wDay as i32,
+                            now.wHour as i32,
+                            now.wMinute as i32,
+                            0,
+                        );
+                        let now_min = now.wHour as i32 * 60 + now.wMinute as i32;
+                        let lead = st.settings.lead_time_minutes.clamp(0, 60);
+                        let flags = [
+                            st.settings.alerts.fajr,
+                            st.settings.alerts.sunrise,
+                            st.settings.alerts.dhuhr,
+                            st.settings.alerts.asr,
+                            st.settings.alerts.maghrib,
+                            st.settings.alerts.isha,
+                        ];
+                        for (idx, &pm) in sched.minutes.iter().enumerate() {
+                            if flags[idx] && now_min == (pm - lead + 1440) % 1440 {
+                                let key = (now.wYear, now.wMonth, now.wDay, idx);
+                                if st.last_adhan_key != Some(key) {
+                                    st.last_adhan_key = Some(key);
+                                    fire = Some((
+                                        resolve_adhan_path(&st.settings),
+                                        st.settings.adhan_volume,
+                                    ));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                (st.settings.clone(), st.settings.trim_memory_idle, fire)
             };
-            let _ = InvalidateRect(hwnd, None, false);
+
+            if let Some((path, vol)) = trigger_audio {
+                play_adhan_audio(path.as_deref(), vol);
+            }
+
+            // Dirty-bit repainting: skip WM_PAINT completely when visual output is unchanged.
+            if settings.show_widget && data.renderer.widget_needs_repaint(&settings) {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+
             let sh = data.ctx.settings_hwnd.get();
             if !sh.0.is_null() {
                 let _ = InvalidateRect(sh, None, false);
@@ -1073,10 +1361,11 @@ unsafe extern "system" fn widget_wnd_proc(
                 let c = data.ctx.trim_counter.get().wrapping_add(1);
                 data.ctx.trim_counter.set(c);
                 let interval = data.ctx.timer_interval_ms.get();
-                if interval >= 15_000 || c % 15 == 0 {
+                if interval >= 10_000 || c % 15 == 0 {
                     trim_working_set();
                 }
             }
+            update_widget_timer(&data.ctx);
             LRESULT(0)
         }
         WM_PAINT => {
@@ -1084,12 +1373,16 @@ unsafe extern "system" fn widget_wnd_proc(
             let _hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
+            let w_px = (rc.right - rc.left).max(1) as u32;
+            let h_px = (rc.bottom - rc.top).max(1) as u32;
             let dpi = data.ctx.widget_dpi.get().max(96.0);
             let scale = dpi / 96.0;
-            let lw = (rc.right - rc.left) as f32 / scale;
-            let lh = (rc.bottom - rc.top) as f32 / scale;
+            let lw = w_px as f32 / scale;
+            let lh = h_px as f32 / scale;
             let settings = data.ctx.state.borrow().settings.clone();
-            let _ = data.renderer.render_widget_window(&settings, lw, lh);
+            let _ = data
+                .renderer
+                .render_widget_window(hwnd, w_px, h_px, dpi, &settings, lw, lh);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -1196,9 +1489,14 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_SIZE => {
             let w_px = (lparam.0 & 0xFFFF) as u32;
             let h_px = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if let Ok(mut st) = data.ctx.state.try_borrow_mut() {
+                st.maximized = IsZoomed(hwnd).as_bool();
+            }
+            if wparam.0 == SIZE_MINIMIZED as usize || w_px == 0 || h_px == 0 {
+                return LRESULT(0);
+            }
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             data.ctx.settings_dpi.set(dpi);
-            data.ctx.state.borrow_mut().maximized = IsZoomed(hwnd).as_bool();
             data.renderer.resize(w_px, h_px, dpi);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -1233,6 +1531,8 @@ unsafe extern "system" fn settings_wnd_proc(
             if let Some(h) = hit {
                 match h.action {
                     ControlAction::DragHueSpectrum
+                    | ControlAction::DragAccentSat
+                    | ControlAction::DragAccentVal
                     | ControlAction::DragUiScale
                     | ControlAction::DragWidgetOpacity
                     | ControlAction::DragGlassTint
@@ -1485,6 +1785,10 @@ fn main() -> Result<()> {
             timer_interval_ms: Cell::new(0),
             trim_counter: Cell::new(0),
         });
+        let _ = sync_windows_timezone(&ctx, false);
+
+        // Register themed rounded popup menu class
+        menu::register_menu_class(instance);
 
         // Register Widget class
         let widget_class = w!("salahdesk_widget_class");

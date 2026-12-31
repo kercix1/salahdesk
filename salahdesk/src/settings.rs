@@ -41,9 +41,9 @@ impl PageId {
             PageId::General => "Startup, clock format, Hijri date, and language",
             PageId::PrayerTimes => "Calculation method, Asr rule, and minute offsets",
             PageId::Appearance => "Accent color, typography, background, border, and content",
-            PageId::Location => "City preset, coordinates, timezone, and Qibla",
+            PageId::Location => "City preset, coordinates, and automatic timezone sync",
             PageId::DesktopMode => "Layout, spacing, desktop placement, snap, and lock",
-            PageId::Notifications => "Reminders, audio volume, quiet hours, and alerts",
+            PageId::Notifications => "Reminders, custom Adhan audio, volume, and alerts",
             PageId::Advanced => "Rendering, memory trimming, persistence, and reset",
         }
     }
@@ -67,17 +67,27 @@ pub enum CalculationMethod {
     Isna,
     Egypt,
     Makkah,
+    Dubai,
+    Kuwait,
+    Qatar,
+    Singapore,
+    Turkey,
     Karachi,
     Tehran,
     Jafari,
 }
 
 impl CalculationMethod {
-    pub const ALL: [CalculationMethod; 7] = [
+    pub const ALL: [CalculationMethod; 12] = [
         Self::Mwl,
         Self::Isna,
         Self::Egypt,
         Self::Makkah,
+        Self::Dubai,
+        Self::Kuwait,
+        Self::Qatar,
+        Self::Singapore,
+        Self::Turkey,
         Self::Karachi,
         Self::Tehran,
         Self::Jafari,
@@ -89,6 +99,11 @@ impl CalculationMethod {
             Self::Isna => "ISNA (North America)",
             Self::Egypt => "Egyptian General Auth.",
             Self::Makkah => "Umm al-Qura (Makkah)",
+            Self::Dubai => "Dubai / Gulf Region",
+            Self::Kuwait => "Kuwait",
+            Self::Qatar => "Qatar",
+            Self::Singapore => "MUIS (Singapore)",
+            Self::Turkey => "Diyanet (Turkey)",
             Self::Karachi => "University of Karachi",
             Self::Tehran => "University of Tehran",
             Self::Jafari => "Shia Ithna-Ashari",
@@ -345,7 +360,9 @@ pub struct Settings {
     pub latitude: f64,
     pub longitude: f64,
     pub elevation_meters: i32,
-    pub timezone_offset_hours: i32,
+    pub auto_timezone: bool,
+    pub timezone_offset_hours: i32,   // legacy whole-hour field retained for old configs
+    pub timezone_offset_minutes: i32, // authoritative offset in minutes (supports DST / +5:30)
 
     // Desktop Mode — Layout, Spacing & Positioning
     pub show_widget: bool,
@@ -363,6 +380,7 @@ pub struct Settings {
     pub notifications_enabled: bool,
     pub lead_time_minutes: i32,
     pub play_adhan_audio: bool,
+    pub adhan_audio_path: Option<String>,
     pub adhan_volume: i32,
     pub quiet_hours_enabled: bool,
     pub toast_duration_seconds: i32,
@@ -401,7 +419,7 @@ impl Default for Settings {
             widget_font_weight: FontWeightOpt::Medium,
             widget_letter_spacing: 0,
 
-            widget_bg_rgb: [22, 25, 31],
+            widget_bg_rgb: [36, 36, 39],
             widget_opacity: 92,
             surface_style: SurfaceStyle::Solid,
             glass_tint_opacity: 32,
@@ -425,7 +443,9 @@ impl Default for Settings {
             latitude: 51.5072,
             longitude: -0.1276,
             elevation_meters: 11,
+            auto_timezone: true,
             timezone_offset_hours: 0,
+            timezone_offset_minutes: 0,
 
             show_widget: true,
             widget_layout: WidgetLayout::Vertical,
@@ -441,6 +461,7 @@ impl Default for Settings {
             notifications_enabled: true,
             lead_time_minutes: 10,
             play_adhan_audio: true,
+            adhan_audio_path: None,
             adhan_volume: 65,
             quiet_hours_enabled: false,
             toast_duration_seconds: 8,
@@ -455,23 +476,28 @@ impl Default for Settings {
     }
 }
 
-pub const ACCENT_SWATCHES: [[u8; 3]; 7] = [
+pub const ACCENT_SWATCHES: [[u8; 3]; 12] = [
     [0, 120, 212],   // Windows Blue
     [10, 132, 255],  // Sky Blue
-    [16, 185, 129],  // Emerald
+    [6, 182, 212],   // Cyan
     [20, 184, 166],  // Teal
+    [16, 185, 129],  // Emerald
+    [132, 204, 22],  // Lime
     [217, 119, 6],   // Amber
-    [99, 102, 241],  // Indigo
+    [249, 115, 22],  // Orange
     [225, 29, 72],   // Rose
+    [236, 72, 153],  // Pink
+    [139, 92, 246],  // Violet
+    [148, 163, 184], // Slate Silver
 ];
 
 pub const BG_SWATCHES: [[u8; 3]; 6] = [
-    [22, 25, 31],
-    [18, 18, 20],
-    [12, 16, 24],
-    [20, 26, 24],
-    [28, 24, 30],
-    [32, 32, 36],
+    [36, 36, 39],    // Dark Grey (default)
+    [26, 26, 29],    // Charcoal
+    [46, 46, 51],    // Soft Graphite
+    [22, 24, 29],    // Slate
+    [24, 29, 27],    // Deep Pine
+    [31, 28, 32],    // Plum Grey
 ];
 
 pub const BORDER_SWATCHES: [[u8; 3]; 6] = [
@@ -509,21 +535,25 @@ pub struct CityPreset {
     pub lat: f64,
     pub lon: f64,
     pub elev: i32,
-    pub tz: i32,
+    pub tz_min: i32,
     pub method: CalculationMethod,
 }
 
-pub const CITY_PRESETS: [CityPreset; 10] = [
-    CityPreset { city: "London", country: "United Kingdom", lat: 51.5072, lon: -0.1276, elev: 11, tz: 0, method: CalculationMethod::Mwl },
-    CityPreset { city: "Makkah", country: "Saudi Arabia", lat: 21.4225, lon: 39.8262, elev: 277, tz: 3, method: CalculationMethod::Makkah },
-    CityPreset { city: "Madinah", country: "Saudi Arabia", lat: 24.4672, lon: 39.6112, elev: 608, tz: 3, method: CalculationMethod::Makkah },
-    CityPreset { city: "Istanbul", country: "Turkey", lat: 41.0082, lon: 28.9784, elev: 40, tz: 3, method: CalculationMethod::Mwl },
-    CityPreset { city: "Cairo", country: "Egypt", lat: 30.0444, lon: 31.2357, elev: 23, tz: 2, method: CalculationMethod::Egypt },
-    CityPreset { city: "Dubai", country: "UAE", lat: 25.2048, lon: 55.2708, elev: 5, tz: 4, method: CalculationMethod::Makkah },
-    CityPreset { city: "Karachi", country: "Pakistan", lat: 24.8607, lon: 67.0011, elev: 8, tz: 5, method: CalculationMethod::Karachi },
-    CityPreset { city: "Jakarta", country: "Indonesia", lat: -6.2088, lon: 106.8456, elev: 8, tz: 7, method: CalculationMethod::Mwl },
-    CityPreset { city: "New York", country: "United States", lat: 40.7128, lon: -74.0060, elev: 10, tz: -5, method: CalculationMethod::Isna },
-    CityPreset { city: "Toronto", country: "Canada", lat: 43.6532, lon: -79.3832, elev: 76, tz: -5, method: CalculationMethod::Isna },
+pub const CITY_PRESETS: [CityPreset; 14] = [
+    CityPreset { city: "London", country: "United Kingdom", lat: 51.5072, lon: -0.1276, elev: 11, tz_min: 0, method: CalculationMethod::Mwl },
+    CityPreset { city: "Makkah", country: "Saudi Arabia", lat: 21.4225, lon: 39.8262, elev: 277, tz_min: 180, method: CalculationMethod::Makkah },
+    CityPreset { city: "Madinah", country: "Saudi Arabia", lat: 24.4672, lon: 39.6112, elev: 608, tz_min: 180, method: CalculationMethod::Makkah },
+    CityPreset { city: "Istanbul", country: "Turkey", lat: 41.0082, lon: 28.9784, elev: 40, tz_min: 180, method: CalculationMethod::Turkey },
+    CityPreset { city: "Cairo", country: "Egypt", lat: 30.0444, lon: 31.2357, elev: 23, tz_min: 120, method: CalculationMethod::Egypt },
+    CityPreset { city: "Dubai", country: "UAE", lat: 25.2048, lon: 55.2708, elev: 5, tz_min: 240, method: CalculationMethod::Dubai },
+    CityPreset { city: "Kuwait City", country: "Kuwait", lat: 29.3759, lon: 47.9774, elev: 16, tz_min: 180, method: CalculationMethod::Kuwait },
+    CityPreset { city: "Doha", country: "Qatar", lat: 25.2854, lon: 51.5310, elev: 10, tz_min: 180, method: CalculationMethod::Qatar },
+    CityPreset { city: "Karachi", country: "Pakistan", lat: 24.8607, lon: 67.0011, elev: 8, tz_min: 300, method: CalculationMethod::Karachi },
+    CityPreset { city: "New Delhi", country: "India", lat: 28.6139, lon: 77.2090, elev: 216, tz_min: 330, method: CalculationMethod::Karachi },
+    CityPreset { city: "Singapore", country: "Singapore", lat: 1.3521, lon: 103.8198, elev: 15, tz_min: 480, method: CalculationMethod::Singapore },
+    CityPreset { city: "Jakarta", country: "Indonesia", lat: -6.2088, lon: 106.8456, elev: 8, tz_min: 420, method: CalculationMethod::Mwl },
+    CityPreset { city: "New York", country: "United States", lat: 40.7128, lon: -74.0060, elev: 10, tz_min: -300, method: CalculationMethod::Isna },
+    CityPreset { city: "Toronto", country: "Canada", lat: 43.6532, lon: -79.3832, elev: 76, tz_min: -300, method: CalculationMethod::Isna },
 ];
 
 pub fn rgb_to_hex(rgb: [u8; 3]) -> String {
@@ -601,6 +631,10 @@ impl Settings {
         // Preserve legacy widget_blur_enabled toggle when upgrading old configs.
         if !raw.contains("\"surface_style\"") && s.widget_blur_enabled {
             s.surface_style = SurfaceStyle::Blur;
+        }
+        // Preserve legacy whole-hour timezone when upgrading old configs.
+        if !raw.contains("\"timezone_offset_minutes\"") {
+            s.timezone_offset_minutes = s.timezone_offset_hours * 60;
         }
         Some(s)
     }
@@ -690,8 +724,28 @@ impl Settings {
         self.latitude = c.lat;
         self.longitude = c.lon;
         self.elevation_meters = c.elev;
-        self.timezone_offset_hours = c.tz;
+        if !self.auto_timezone {
+            self.timezone_offset_minutes = c.tz_min;
+            self.timezone_offset_hours = c.tz_min / 60;
+        }
         self.calculation_method = c.method;
+    }
+
+    pub fn effective_tz_hours(&self) -> f64 {
+        self.timezone_offset_minutes.clamp(-720, 840) as f64 / 60.0
+    }
+
+    pub fn format_tz_label(&self) -> String {
+        let mins = self.timezone_offset_minutes.clamp(-720, 840);
+        let sign = if mins < 0 { '-' } else { '+' };
+        let abs = mins.abs();
+        let h = abs / 60;
+        let m = abs % 60;
+        if m == 0 {
+            format!("UTC{}{}", sign, h)
+        } else {
+            format!("UTC{}{}:{:02}", sign, h, m)
+        }
     }
 
     pub fn control_radius(&self) -> f32 {

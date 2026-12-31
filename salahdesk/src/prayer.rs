@@ -122,6 +122,11 @@ pub fn calculate_schedule(
         CalculationMethod::Isna => (15.0, Some(15.0), None, None),
         CalculationMethod::Egypt => (19.5, Some(17.5), None, None),
         CalculationMethod::Makkah => (18.5, None, Some(90.0), None),
+        CalculationMethod::Dubai => (18.2, Some(18.2), None, None),
+        CalculationMethod::Kuwait => (18.0, Some(17.5), None, None),
+        CalculationMethod::Qatar => (18.0, None, Some(90.0), None),
+        CalculationMethod::Singapore => (20.0, Some(18.0), None, None),
+        CalculationMethod::Turkey => (18.0, Some(17.0), None, None),
         CalculationMethod::Karachi => (18.0, Some(18.0), None, None),
         CalculationMethod::Tehran => (17.7, Some(14.0), None, Some(4.5)),
         CalculationMethod::Jafari => (16.0, Some(14.0), None, Some(4.0)),
@@ -130,7 +135,7 @@ pub fn calculate_schedule(
     let jd = julian_date(year, month, day) - settings.longitude / (15.0 * 24.0);
     let (decl, eqt) = sun_position(jd + 0.5);
 
-    let dhuhr = fix_hour(12.0 + settings.timezone_offset_hours as f64 - settings.longitude / 15.0 - eqt);
+    let dhuhr = fix_hour(12.0 + settings.effective_tz_hours() - settings.longitude / 15.0 - eqt);
     let elev = settings.elevation_meters.max(0) as f64;
     let rise_angle = 0.833 + 0.0347 * elev.sqrt();
     let rise_off = sun_angle_offset(rise_angle, settings.latitude, decl).unwrap_or(6.0);
@@ -254,19 +259,4 @@ pub fn format_countdown(seconds: i32, show_seconds: bool) -> String {
     } else {
         format!("{}m", mins)
     }
-}
-
-pub fn calculate_qibla_bearing(latitude: f64, longitude: f64) -> f64 {
-    let kaaba_lat = 21.4225 * D2R;
-    let kaaba_lon = 39.8262 * D2R;
-    let lat = latitude * D2R;
-    let d_lon = kaaba_lon - longitude * D2R;
-    let y = d_lon.sin() * kaaba_lat.cos();
-    let x = lat.cos() * kaaba_lat.sin() - lat.sin() * kaaba_lat.cos() * d_lon.cos();
-    fix_angle(y.atan2(x) * R2D)
-}
-
-pub fn bearing_to_cardinal(deg: f64) -> &'static str {
-    const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
-    DIRS[((fix_angle(deg) / 45.0).round() as usize) % 8]
 }

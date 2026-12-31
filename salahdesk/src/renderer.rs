@@ -1,6 +1,6 @@
+use crate::glass::{build_liquid_glass_bitmap, build_scene_key, GlassSceneKey};
 use crate::prayer::{
-    bearing_to_cardinal, calculate_qibla_bearing, calculate_schedule, format_countdown,
-    format_minutes, PRAYER_ARABIC, PRAYER_NAMES,
+    calculate_schedule, format_countdown, format_minutes, Schedule, PRAYER_ARABIC, PRAYER_NAMES,
 };
 use crate::settings::{
     hsv_to_rgb, parse_hex_rgb, rgb_to_hex, rgb_to_hsv, AsrMethod, BackdropMaterial, ClockFormat,
@@ -16,9 +16,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Brush, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Brush, ID2D1Factory, ID2D1HwndRenderTarget,
+    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
@@ -112,6 +113,8 @@ pub struct AppState {
     pub toast: Option<(String, u32)>,
     pub hits: Vec<HitRegion>,
     pub maximized: bool,
+    pub tz_is_dst: bool,
+    pub last_adhan_key: Option<(u16, u16, u16, usize)>,
 }
 
 impl AppState {
@@ -137,6 +140,8 @@ impl AppState {
             toast: None,
             hits: Vec::with_capacity(128),
             maximized: false,
+            tz_is_dst: false,
+            last_adhan_key: None,
         }
     }
 
@@ -215,7 +220,23 @@ impl AppState {
         let t = ((px - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
         match action {
             ControlAction::DragHueSpectrum => {
-                let rgb = hsv_to_rgb(t * 360.0, 0.88, 0.95);
+                let (_, s, v) = rgb_to_hsv(self.settings.accent_rgb);
+                let sat = if s < 0.08 { 0.85 } else { s };
+                let val = if v < 0.15 { 0.92 } else { v };
+                let rgb = hsv_to_rgb(t * 360.0, sat, val);
+                self.settings.accent_rgb = rgb;
+                self.accent_hex = rgb_to_hex(rgb);
+            }
+            ControlAction::DragAccentSat => {
+                let (h, _, v) = rgb_to_hsv(self.settings.accent_rgb);
+                let val = if v < 0.12 { 0.92 } else { v };
+                let rgb = hsv_to_rgb(h, t, val);
+                self.settings.accent_rgb = rgb;
+                self.accent_hex = rgb_to_hex(rgb);
+            }
+            ControlAction::DragAccentVal => {
+                let (h, s, _) = rgb_to_hsv(self.settings.accent_rgb);
+                let rgb = hsv_to_rgb(h, s, (0.15 + t * 0.85).clamp(0.15, 1.0));
                 self.settings.accent_rgb = rgb;
                 self.accent_hex = rgb_to_hex(rgb);
             }
@@ -280,12 +301,33 @@ struct GlassBrushCache {
     rim_brush: ID2D1Brush,
 }
 
+struct ScheduleCacheKey {
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    sec: u16,
+    tz_min: i32,
+    method: u8,
+    asr: u8,
+    high_lat: u8,
+    lat_i: i64,
+    lon_i: i64,
+    elev: i32,
+    offsets: [i32; 6],
+}
+
 pub struct Renderer {
     d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
     pub rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     glass_cache: Option<GlassBrushCache>,
+    glass_bitmap: Option<(GlassSceneKey, ID2D1Bitmap)>,
+    glass_dirty: bool,
+    cached_schedule: Option<(ScheduleCacheKey, Schedule)>,
+    last_widget_sig: Option<u64>,
 
     // Settings UI formats (fixed clean Segoe UI)
     fmt_title: IDWriteTextFormat,
@@ -427,6 +469,10 @@ impl Renderer {
             rt,
             brush,
             glass_cache: None,
+            glass_bitmap: None,
+            glass_dirty: true,
+            cached_schedule: None,
+            last_widget_sig: None,
             fmt_title,
             fmt_page_heading,
             fmt_section,
@@ -487,12 +533,178 @@ impl Renderer {
         }
     }
 
-    pub unsafe fn resize(&self, width_px: u32, height_px: u32, dpi: f32) {
+    pub unsafe fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) {
         self.rt.SetDpi(dpi, dpi);
         let _ = self.rt.Resize(&D2D_SIZE_U {
             width: width_px.max(1),
             height: height_px.max(1),
         });
+        self.glass_dirty = true;
+    }
+
+    pub fn invalidate_glass(&mut self) {
+        self.glass_dirty = true;
+    }
+
+    pub fn release_glass_cache(&mut self) {
+        self.glass_bitmap = None;
+        self.glass_cache = None;
+        self.glass_dirty = true;
+    }
+
+    pub unsafe fn ensure_glass_bitmap(
+        &mut self,
+        hwnd: HWND,
+        w_px: u32,
+        h_px: u32,
+        dpi: f32,
+        settings: &Settings,
+    ) {
+        if settings.surface_style != SurfaceStyle::LiquidGlass {
+            self.release_glass_cache();
+            return;
+        }
+        let Some(key) = build_scene_key(hwnd, w_px, h_px, dpi, settings) else {
+            return;
+        };
+        if !self.glass_dirty {
+            if let Some((cached_key, _)) = &self.glass_bitmap {
+                if cached_key == &key {
+                    return;
+                }
+            }
+        }
+        self.glass_dirty = false;
+        self.glass_bitmap = None;
+
+        if let Some(buf) = build_liquid_glass_bitmap(hwnd, &key) {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+            };
+            let pitch = buf.width * 4;
+            if let Ok(bmp) = self.rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: buf.width,
+                    height: buf.height,
+                },
+                Some(buf.pixels.as_ptr() as *const std::ffi::c_void),
+                pitch,
+                &props,
+            ) {
+                self.glass_bitmap = Some((key, bmp));
+            }
+        }
+    }
+
+    fn get_cached_schedule(&mut self, settings: &Settings, st: &windows::Win32::Foundation::SYSTEMTIME) -> Schedule {
+        let key = ScheduleCacheKey {
+            year: st.wYear,
+            month: st.wMonth,
+            day: st.wDay,
+            hour: st.wHour,
+            minute: st.wMinute,
+            sec: if settings.show_seconds { st.wSecond } else { 0 },
+            tz_min: settings.timezone_offset_minutes,
+            method: settings.calculation_method as u8,
+            asr: settings.asr_method as u8,
+            high_lat: settings.high_latitude_rule as u8,
+            lat_i: (settings.latitude * 10_000.0).round() as i64,
+            lon_i: (settings.longitude * 10_000.0).round() as i64,
+            elev: settings.elevation_meters,
+            offsets: [
+                settings.offsets.fajr,
+                settings.offsets.sunrise,
+                settings.offsets.dhuhr,
+                settings.offsets.asr,
+                settings.offsets.maghrib,
+                settings.offsets.isha,
+            ],
+        };
+        if let Some((ck, sched)) = &self.cached_schedule {
+            if ck.year == key.year
+                && ck.month == key.month
+                && ck.day == key.day
+                && ck.hour == key.hour
+                && ck.minute == key.minute
+                && ck.sec == key.sec
+                && ck.tz_min == key.tz_min
+                && ck.method == key.method
+                && ck.asr == key.asr
+                && ck.high_lat == key.high_lat
+                && ck.lat_i == key.lat_i
+                && ck.lon_i == key.lon_i
+                && ck.elev == key.elev
+                && ck.offsets == key.offsets
+            {
+                return sched.clone();
+            }
+        }
+        let sched = calculate_schedule(
+            settings,
+            st.wYear as i32,
+            st.wMonth as i32,
+            st.wDay as i32,
+            st.wHour as i32,
+            st.wMinute as i32,
+            if settings.show_seconds { st.wSecond as i32 } else { 0 },
+        );
+        self.cached_schedule = Some((key, sched.clone()));
+        sched
+    }
+
+    pub unsafe fn widget_needs_repaint(&self, settings: &Settings) -> bool {
+        let st = GetLocalTime();
+        let sig = self.compute_sig(settings, &st);
+        self.last_widget_sig != Some(sig)
+    }
+
+    fn compute_sig(&self, settings: &Settings, st: &windows::Win32::Foundation::SYSTEMTIME) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        st.wYear.hash(&mut h);
+        st.wMonth.hash(&mut h);
+        st.wDay.hash(&mut h);
+        st.wHour.hash(&mut h);
+        st.wMinute.hash(&mut h);
+        if settings.show_seconds {
+            st.wSecond.hash(&mut h);
+        }
+        settings.timezone_offset_minutes.hash(&mut h);
+        settings.accent_rgb.hash(&mut h);
+        settings.widget_bg_rgb.hash(&mut h);
+        settings.widget_border_rgb.hash(&mut h);
+        settings.widget_opacity.hash(&mut h);
+        (settings.surface_style as u8).hash(&mut h);
+        settings.glass_tint_opacity.hash(&mut h);
+        settings.glass_rim_intensity.hash(&mut h);
+        (settings.glass_blur_preset as u8).hash(&mut h);
+        (settings.widget_layout as u8).hash(&mut h);
+        settings.show_countdown.hash(&mut h);
+        settings.show_prayer_names.hash(&mut h);
+        settings.show_arabic_names.hash(&mut h);
+        settings.show_prayer_icons.hash(&mut h);
+        settings.show_sunrise_on_widget.hash(&mut h);
+        settings.show_city_header.hash(&mut h);
+        settings.city_name.hash(&mut h);
+        (settings.clock_format as u8).hash(&mut h);
+        (settings.calculation_method as u8).hash(&mut h);
+        (settings.asr_method as u8).hash(&mut h);
+        settings.widget_text_scale.hash(&mut h);
+        settings.widget_padding.hash(&mut h);
+        settings.widget_corner_radius.hash(&mut h);
+        settings.widget_item_spacing.hash(&mut h);
+        settings.widget_border_enabled.hash(&mut h);
+        settings.widget_border_thickness.hash(&mut h);
+        settings.font_family_index.hash(&mut h);
+        (settings.widget_font_weight as u8).hash(&mut h);
+        settings.widget_letter_spacing.hash(&mut h);
+        self.glass_dirty.hash(&mut h);
+        h.finish()
     }
 
     unsafe fn fill_rect(&self, r: RectF, color: D2D1_COLOR_F) {
@@ -928,11 +1140,12 @@ impl Renderer {
     }
 
     unsafe fn draw_hue_spectrum(&self, state: &mut AppState, rect: RectF) {
+        let (_, cur_s, cur_v) = rgb_to_hsv(state.settings.accent_rgb);
         let segs = 36;
         let seg_w = rect.w / segs as f32;
         for i in 0..segs {
             let hue = (i as f32 + 0.5) / segs as f32 * 360.0;
-            let [r, g, b] = hsv_to_rgb(hue, 0.88, 0.95);
+            let [r, g, b] = hsv_to_rgb(hue, cur_s.max(0.70), cur_v.max(0.85));
             self.fill_rect(
                 RectF::new(rect.x + i as f32 * seg_w, rect.y, seg_w + 0.6, rect.h),
                 rgba(r, g, b, 1.0),
@@ -948,8 +1161,8 @@ impl Renderer {
         self.rt.FillEllipse(
             &D2D1_ELLIPSE {
                 point: D2D_POINT_2F { x: marker_x, y: cy },
-                radiusX: 7.5,
-                radiusY: 7.5,
+                radiusX: 7.0,
+                radiusY: 7.0,
             },
             &self.brush,
         );
@@ -957,17 +1170,71 @@ impl Renderer {
         self.rt.DrawEllipse(
             &D2D1_ELLIPSE {
                 point: D2D_POINT_2F { x: marker_x, y: cy },
-                radiusX: 7.5,
-                radiusY: 7.5,
+                radiusX: 7.0,
+                radiusY: 7.0,
             },
             &self.brush,
-            1.8,
+            1.6,
             None,
         );
 
         state.hits.push(HitRegion {
             rect: RectF::new(rect.x - 6.0, rect.y - 6.0, rect.w + 12.0, rect.h + 12.0),
             action: ControlAction::DragHueSpectrum,
+            cursor_ibeam: false,
+        });
+    }
+
+    unsafe fn draw_gradient_bar(
+        &self,
+        state: &mut AppState,
+        rect: RectF,
+        t_val: f32,
+        left_rgb: [u8; 3],
+        right_rgb: [u8; 3],
+        label: &str,
+        action: ControlAction,
+    ) {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(left_rgb[0], left_rgb[1], left_rgb[2], 1.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(right_rgb[0], right_rgb[1], right_rgb[2], 1.0),
+            },
+        ];
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: D2D_POINT_2F { x: rect.x, y: rect.y },
+            endPoint: D2D_POINT_2F { x: rect.right(), y: rect.y },
+        };
+        if let Ok(sc) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            if let Ok(lg) = self.rt.CreateLinearGradientBrush(&props, None, &sc) {
+                if let Ok(lg_brush) = lg.cast::<ID2D1Brush>() {
+                    self.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(rect),
+                            radiusX: 4.0,
+                            radiusY: 4.0,
+                        },
+                        &lg_brush,
+                    );
+                }
+            }
+        }
+        self.stroke_round(rect, 4.0, 1.0, rgba(255, 255, 255, 0.16));
+        let mx = rect.x + t_val.clamp(0.0, 1.0) * rect.w;
+        let cy = rect.y + rect.h * 0.5;
+        let [ar, ag, ab] = state.settings.accent_rgb;
+        self.brush.SetColor(&rgba(ar, ag, ab, 1.0));
+        self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: mx, y: cy }, radiusX: 6.0, radiusY: 6.0 }, &self.brush);
+        self.brush.SetColor(&rgba(255, 255, 255, 1.0));
+        self.rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: mx, y: cy }, radiusX: 6.0, radiusY: 6.0 }, &self.brush, 1.4, None);
+        self.draw_text(label, RectF::new(rect.x, rect.y - 16.0, 120.0, 14.0), &self.fmt_small, rgba(160, 160, 168, 1.0));
+        state.hits.push(HitRegion {
+            rect: RectF::new(rect.x - 6.0, rect.y - 6.0, rect.w + 12.0, rect.h + 12.0),
+            action,
             cursor_ibeam: false,
         });
     }
@@ -1205,12 +1472,12 @@ impl Renderer {
     unsafe fn draw_card_frame(&self, state: &AppState, rect: RectF, row_heights: &[f32]) {
         let r = state.settings.card_radius();
         let card_bg = match state.settings.backdrop_material {
-            BackdropMaterial::Acrylic => rgba(42, 44, 50, 0.90),
-            BackdropMaterial::Solid => rgba(38, 38, 41, 1.0),
-            BackdropMaterial::Mica => rgba(40, 40, 43, 1.0),
+            BackdropMaterial::Acrylic => rgba(44, 44, 48, 0.90),
+            BackdropMaterial::Solid => rgba(42, 42, 45, 1.0),
+            BackdropMaterial::Mica => rgba(44, 44, 47, 1.0),
         };
         self.fill_round(rect, r, card_bg);
-        self.stroke_round(rect, r, 1.0, rgba(255, 255, 255, 0.07));
+        self.stroke_round(rect, r, 1.0, rgba(255, 255, 255, 0.08));
         let mut y = rect.y;
         for (i, h) in row_heights.iter().enumerate() {
             y += *h;
@@ -1310,14 +1577,14 @@ impl Renderer {
 
         let [ar, ag, ab] = state.settings.accent_rgb;
         let bg = match state.settings.backdrop_material {
-            BackdropMaterial::Acrylic => rgba(26, 28, 33, 1.0),
-            BackdropMaterial::Solid => rgba(28, 28, 30, 1.0),
-            BackdropMaterial::Mica => rgba(30, 30, 32, 1.0),
+            BackdropMaterial::Acrylic => rgba(29, 29, 32, 1.0),
+            BackdropMaterial::Solid => rgba(30, 30, 32, 1.0),
+            BackdropMaterial::Mica => rgba(31, 31, 33, 1.0),
         };
         let chrome_bg = match state.settings.backdrop_material {
-            BackdropMaterial::Acrylic => rgba(32, 34, 40, 1.0),
-            BackdropMaterial::Solid => rgba(33, 33, 35, 1.0),
-            BackdropMaterial::Mica => rgba(35, 35, 38, 1.0),
+            BackdropMaterial::Acrylic => rgba(36, 36, 39, 1.0),
+            BackdropMaterial::Solid => rgba(36, 36, 38, 1.0),
+            BackdropMaterial::Mica => rgba(37, 37, 39, 1.0),
         };
 
         self.rt.BeginDraw();
@@ -1718,22 +1985,63 @@ impl Renderer {
                 y += 50.0;
             }
             PageId::Appearance => {
-                // Section 1: Accent & Theme (with visual hue spectrum picker + HEX box)
+                // Section 1: Accent & Theme (12 swatches + hue spectrum + saturation/brightness + HEX box)
                 self.draw_section_heading(col_x, y, col_w, "Accent & Theme");
                 y += 26.0;
-                let accent_picker_h = 104.0;
+                let accent_picker_h = 154.0;
                 let c1_heights = [accent_picker_h, row_h, row_h, row_h];
                 let c1_total: f32 = c1_heights.iter().sum();
                 let c1 = RectF::new(col_x, y, col_w, c1_total);
                 self.draw_card_frame(state, c1, &c1_heights);
 
                 let a0 = RectF::new(c1.x, y, col_w, accent_picker_h);
-                self.draw_row_labels(state, RectF::new(a0.x, a0.y, col_w, 58.0), "app-accent", "Custom accent color", "Pick a preset, drag the color spectrum, or enter a HEX value.", 300.0);
+                self.draw_row_labels(state, RectF::new(a0.x, a0.y, col_w, 54.0), "app-accent", "Custom accent color", "Pick from 12 curated swatches, adjust hue/sat/brightness, or type HEX.", 130.0);
                 let accent_hex = state.accent_hex.clone();
                 let accent_rgb = state.settings.accent_rgb;
-                self.draw_swatches(state, a0.right() - 128.0, a0.y + 30.0, &ACCENT_SWATCHES, accent_rgb, ControlAction::SetAccentSwatch);
-                self.draw_hex_box(state, RectF::new(a0.right() - 116.0, a0.y + 16.0, 100.0, 28.0), TextFieldId::AccentHex, &accent_hex, accent_rgb);
-                self.draw_hue_spectrum(state, RectF::new(a0.x + 16.0, a0.y + 68.0, col_w - 32.0, 18.0));
+                self.draw_hex_box(state, RectF::new(a0.right() - 116.0, a0.y + 15.0, 100.0, 28.0), TextFieldId::AccentHex, &accent_hex, accent_rgb);
+                // 12 swatches laid out left-to-right neatly above spectrum bar
+                let sw_left = a0.x + 16.0;
+                let sw_gap = ((col_w - 32.0 - 20.0) / 11.0).clamp(22.0, 34.0);
+                for (i, sw) in ACCENT_SWATCHES.iter().enumerate() {
+                    let sx = sw_left + i as f32 * sw_gap + 10.0;
+                    let sy = a0.y + 62.0;
+                    let active = accent_rgb == *sw;
+                    self.brush.SetColor(&rgba(sw[0], sw[1], sw[2], 1.0));
+                    self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx, y: sy }, radiusX: 8.5, radiusY: 8.5 }, &self.brush);
+                    if active {
+                        self.brush.SetColor(&rgba(255, 255, 255, 1.0));
+                        self.rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx, y: sy }, radiusX: 11.0, radiusY: 11.0 }, &self.brush, 1.6, None);
+                    } else {
+                        self.brush.SetColor(&rgba(255, 255, 255, 0.16));
+                        self.rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx, y: sy }, radiusX: 8.7, radiusY: 8.7 }, &self.brush, 0.8, None);
+                    }
+                    state.hits.push(HitRegion {
+                        rect: RectF::new(sx - 10.0, sy - 10.0, 20.0, 20.0),
+                        action: ControlAction::SetAccentSwatch(i),
+                        cursor_ibeam: false,
+                    });
+                }
+                self.draw_hue_spectrum(state, RectF::new(a0.x + 16.0, a0.y + 84.0, col_w - 32.0, 14.0));
+                let (cur_h, cur_s, cur_v) = rgb_to_hsv(accent_rgb);
+                let half_w = (col_w - 48.0) * 0.5;
+                self.draw_gradient_bar(
+                    state,
+                    RectF::new(a0.x + 16.0, a0.y + 124.0, half_w, 12.0),
+                    cur_s,
+                    hsv_to_rgb(cur_h, 0.0, cur_v.max(0.25)),
+                    hsv_to_rgb(cur_h, 1.0, cur_v.max(0.25)),
+                    &format!("Saturation  {}%", (cur_s * 100.0).round() as i32),
+                    ControlAction::DragAccentSat,
+                );
+                self.draw_gradient_bar(
+                    state,
+                    RectF::new(a0.x + 32.0 + half_w, a0.y + 124.0, half_w, 12.0),
+                    ((cur_v - 0.15) / 0.85).clamp(0.0, 1.0),
+                    hsv_to_rgb(cur_h, cur_s, 0.15),
+                    hsv_to_rgb(cur_h, cur_s, 1.0),
+                    &format!("Brightness  {}%", (cur_v * 100.0).round() as i32),
+                    ControlAction::DragAccentVal,
+                );
 
                 let mut cy = y + accent_picker_h;
                 let m0 = RectF::new(c1.x, cy, col_w, row_h);
@@ -1802,7 +2110,7 @@ impl Renderer {
                 cy += row_h;
 
                 let bs = RectF::new(c3.x, cy, col_w, row_h);
-                self.draw_row_labels(state, bs, "app-blur", "Surface style", "Solid keeps flat tint; Blur adds DWM acrylic; Liquid Glass adds specular rim.", 295.0);
+                self.draw_row_labels(state, bs, "app-blur", "Surface style", "Solid flat dark grey, DWM acrylic blur, or wallpaper-refracted Liquid Glass.", 295.0);
                 self.draw_segmented(state, bs.right() - 16.0, bs.y + row_h * 0.5, &[
                     ("Solid", state.settings.surface_style == SurfaceStyle::Solid, ControlAction::SetSurfaceStyle(0)),
                     ("Blur", state.settings.surface_style == SurfaceStyle::Blur, ControlAction::SetSurfaceStyle(1)),
@@ -1818,13 +2126,13 @@ impl Renderer {
                     cy += row_h;
 
                     let g1 = RectF::new(c3.x, cy, col_w, row_h);
-                    self.draw_row_labels(state, g1, "app-glass-rim", "Rim highlight intensity", "Specular edge sheen and inner caustic bevel strength.", 220.0);
+                    self.draw_row_labels(state, g1, "app-glass-rim", "Refraction & rim intensity", "Controls optical bevel bending, dispersion, and specular Fresnel edge.", 220.0);
                     let gr_lbl = format!("{}%", state.settings.glass_rim_intensity);
                     self.draw_slider(state, g1.right() - 210.0, g1.y + row_h * 0.5, 140.0, state.settings.glass_rim_intensity, 0, 100, &gr_lbl, ControlAction::DragGlassRim);
                     cy += row_h;
 
                     let g2 = RectF::new(c3.x, cy, col_w, row_h);
-                    self.draw_row_labels(state, g2, "app-glass-blur", "Glass blur preset", "Switch between gentle Mica, clear Acrylic, or frosted glass.", 260.0);
+                    self.draw_row_labels(state, g2, "app-glass-blur", "Glass blur preset", "Optical blur strength (cached once for near-0% idle GPU & RAM).", 260.0);
                     self.draw_segmented(state, g2.right() - 16.0, g2.y + row_h * 0.5, &[
                         ("Subtle", state.settings.glass_blur_preset == GlassBlurPreset::Subtle, ControlAction::SetGlassBlurPreset(0)),
                         ("Clear", state.settings.glass_blur_preset == GlassBlurPreset::Clear, ControlAction::SetGlassBlurPreset(1)),
@@ -1872,11 +2180,14 @@ impl Renderer {
             PageId::Location => {
                 self.draw_section_heading(col_x, y, col_w, "Active Location");
                 y += 26.0;
-                let c1 = RectF::new(col_x, y, col_w, row_h);
-                self.draw_card_uniform(state, c1, 1, row_h);
+                let c1 = RectF::new(col_x, y, col_w, row_h * 2.0);
+                self.draw_card_uniform(state, c1, 2, row_h);
                 let r0 = RectF::new(c1.x, y, col_w, row_h);
-                self.draw_row_labels(state, r0, "loc-city", "City preset", &format!("{}, {} — click to cycle preset city.", state.settings.city_name, state.settings.country_name), 180.0);
+                self.draw_row_labels(state, r0, "loc-city", "City preset", &format!("{}, {} — sets coordinates and regional calculation preset.", state.settings.city_name, state.settings.country_name), 180.0);
                 self.draw_button(state, RectF::new(r0.right() - 166.0, r0.y + row_h * 0.5 - 14.0, 150.0, 28.0), CITY_PRESETS[state.settings.city_index % CITY_PRESETS.len()].city, false, ControlAction::CycleCity);
+                let dst_lbl = if state.tz_is_dst { "DST active" } else { "Standard time" };
+                let tz_desc = format!("Detected: {} ({}). Updates automatically when Windows clock changes.", state.settings.format_tz_label(), dst_lbl);
+                self.draw_toggle_row(state, c1.x, y + row_h, col_w, row_h, "loc-autotz", "Auto-sync Windows timezone & DST", &tz_desc, state.settings.auto_timezone, ControlAction::ToggleAutoTimezone);
                 y += c1.h + 22.0;
 
                 self.draw_section_heading(col_x, y, col_w, "Coordinates");
@@ -1893,35 +2204,19 @@ impl Renderer {
                 self.draw_row_labels(state, l2, "loc-elev", "Elevation", "Meters above sea level for horizon dip adjustment.", 130.0);
                 self.draw_stepper(state, l2.right() - 16.0, l2.y + row_h * 0.5, &format!("{}m", state.settings.elevation_meters), ControlAction::StepElevation(-1), ControlAction::StepElevation(1));
                 let l3 = RectF::new(c2.x, y + row_h * 3.0, col_w, row_h);
-                self.draw_row_labels(state, l3, "loc-tz", "UTC timezone offset", "Fixed hour offset from Coordinated Universal Time.", 130.0);
-                self.draw_stepper(state, l3.right() - 16.0, l3.y + row_h * 0.5, &format!("UTC{:+}", state.settings.timezone_offset_hours), ControlAction::StepTimezone(-1), ControlAction::StepTimezone(1));
-                y += c2.h + 22.0;
-
-                self.draw_section_heading(col_x, y, col_w, "Qibla Direction");
-                y += 26.0;
-                let qc = RectF::new(col_x, y, col_w, 92.0);
-                self.draw_card_uniform(state, qc, 1, 92.0);
-                let qibla = calculate_qibla_bearing(state.settings.latitude, state.settings.longitude);
-                self.draw_text("Direction to Makkah", RectF::new(qc.x + 16.0, qc.y + 18.0, 260.0, 20.0), &self.fmt_body, rgba(242, 242, 244, 1.0));
-                self.draw_text(
-                    &format!("{:.1}\u{00B0} {} clockwise from true north", qibla, bearing_to_cardinal(qibla)),
-                    RectF::new(qc.x + 16.0, qc.y + 44.0, 320.0, 24.0),
-                    &self.fmt_widget_hero,
-                    rgba(ar, ag, ab, 1.0),
-                );
-                let cx = qc.right() - 52.0;
-                let cy = qc.y + 46.0;
-                self.brush.SetColor(&rgba(28, 28, 30, 1.0));
-                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 30.0, radiusY: 30.0 }, &self.brush);
-                self.brush.SetColor(&rgba(255, 255, 255, 0.14));
-                self.rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 30.0, radiusY: 30.0 }, &self.brush, 1.0, None);
-                let rad = (qibla - 90.0).to_radians() as f32;
-                let nx = cx + rad.cos() * 22.0;
-                let ny = cy + rad.sin() * 22.0;
-                self.draw_line(cx, cy, nx, ny, 2.5, rgba(ar, ag, ab, 1.0));
-                self.brush.SetColor(&rgba(244, 244, 246, 1.0));
-                self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 3.0, radiusY: 3.0 }, &self.brush);
-                y += qc.h + 36.0;
+                let tz_sub = if state.settings.auto_timezone {
+                    "Synced with Windows. Click Sync or disable Auto-sync to override."
+                } else {
+                    "Manual UTC offset (steps in 30-minute increments)."
+                };
+                self.draw_row_labels(state, l3, "loc-tz", "UTC timezone offset", tz_sub, 180.0);
+                let tz_lbl = state.settings.format_tz_label();
+                if state.settings.auto_timezone {
+                    self.draw_button(state, RectF::new(l3.right() - 160.0, l3.y + row_h * 0.5 - 14.0, 144.0, 28.0), &format!("Sync ({})", tz_lbl), false, ControlAction::SyncTimezoneNow);
+                } else {
+                    self.draw_stepper(state, l3.right() - 16.0, l3.y + row_h * 0.5, &tz_lbl, ControlAction::StepTimezone(-1), ControlAction::StepTimezone(1));
+                }
+                y += c2.h + 36.0;
             }
             PageId::DesktopMode => {
                 self.draw_section_heading(col_x, y, col_w, "Layout & Spacing");
@@ -1971,9 +2266,9 @@ impl Renderer {
             PageId::Notifications => {
                 self.draw_section_heading(col_x, y, col_w, "Alerts & Sound");
                 y += 26.0;
-                let c1 = RectF::new(col_x, y, col_w, row_h * 6.0);
-                self.draw_card_uniform(state, c1, 6, row_h);
-                self.draw_toggle_row(state, c1.x, y, col_w, row_h, "not-enabled", "Enable prayer reminders", "Show desktop toast notifications when prayer times arrive.", state.settings.notifications_enabled, ControlAction::ToggleNotifications);
+                let c1 = RectF::new(col_x, y, col_w, row_h * 7.0);
+                self.draw_card_uniform(state, c1, 7, row_h);
+                self.draw_toggle_row(state, c1.x, y, col_w, row_h, "not-enabled", "Enable prayer reminders", "Show alerts and trigger audio when scheduled prayer times arrive.", state.settings.notifications_enabled, ControlAction::ToggleNotifications);
                 let r1 = RectF::new(c1.x, y + row_h, col_w, row_h);
                 self.draw_row_labels(state, r1, "not-lead", "Reminder lead time", "Advance notice sent before the scheduled prayer time.", 280.0);
                 self.draw_segmented(state, r1.right() - 16.0, r1.y + row_h * 0.5, &[
@@ -1987,12 +2282,28 @@ impl Renderer {
                 self.draw_row_labels(state, r2, "not-dur", "Banner duration", "Seconds before the notification banner auto-dismisses.", 220.0);
                 let d_lbl = format!("{}s", state.settings.toast_duration_seconds);
                 self.draw_slider(state, r2.right() - 210.0, r2.y + row_h * 0.5, 140.0, state.settings.toast_duration_seconds, 3, 20, &d_lbl, ControlAction::DragToastDuration);
-                self.draw_toggle_row(state, c1.x, y + row_h * 3.0, col_w, row_h, "not-adhan", "Play adhan audio chime", "Play gentle audio alert alongside prayer notifications.", state.settings.play_adhan_audio, ControlAction::TogglePlayAdhan);
-                let r4 = RectF::new(c1.x, y + row_h * 4.0, col_w, row_h);
+                self.draw_toggle_row(state, c1.x, y + row_h * 3.0, col_w, row_h, "not-adhan", "Play adhan audio chime", "Play your chosen Adhan recording (or adhan.wav/mp3 beside the exe).", state.settings.play_adhan_audio, ControlAction::TogglePlayAdhan);
+
+                let rf = RectF::new(c1.x, y + row_h * 4.0, col_w, row_h);
+                let audio_desc = if let Some(ref p) = state.settings.adhan_audio_path {
+                    let fname = std::path::Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(p.as_str());
+                    format!("Selected: {}", fname)
+                } else {
+                    "Pick any .mp3 / .wav (e.g. \"Allahu Akbar\"), or drop adhan.wav beside exe.".to_string()
+                };
+                self.draw_row_labels(state, rf, "not-adhan-file", "Adhan audio file", &audio_desc, 224.0);
+                self.draw_button(state, RectF::new(rf.right() - 214.0, rf.y + row_h * 0.5 - 14.0, 76.0, 28.0), "Browse\u{2026}", false, ControlAction::BrowseAdhanAudio);
+                self.draw_button(state, RectF::new(rf.right() - 130.0, rf.y + row_h * 0.5 - 14.0, 54.0, 28.0), "Test", false, ControlAction::TestAdhanAudio);
+                self.draw_button(state, RectF::new(rf.right() - 68.0, rf.y + row_h * 0.5 - 14.0, 52.0, 28.0), "Clear", false, ControlAction::ClearAdhanAudio);
+
+                let r4 = RectF::new(c1.x, y + row_h * 5.0, col_w, row_h);
                 self.draw_row_labels(state, r4, "not-vol", "Audio volume", "Independent volume for salahdesk reminder audio.", 220.0);
                 let v_lbl = format!("{}%", state.settings.adhan_volume);
                 self.draw_slider(state, r4.right() - 210.0, r4.y + row_h * 0.5, 140.0, state.settings.adhan_volume, 10, 100, &v_lbl, ControlAction::DragAdhanVolume);
-                self.draw_toggle_row(state, c1.x, y + row_h * 5.0, col_w, row_h, "not-quiet", "Quiet hours", "Silence audio alerts during overnight Do Not Disturb hours.", state.settings.quiet_hours_enabled, ControlAction::ToggleQuietHours);
+                self.draw_toggle_row(state, c1.x, y + row_h * 6.0, col_w, row_h, "not-quiet", "Quiet hours", "Silence audio alerts during overnight Do Not Disturb hours.", state.settings.quiet_hours_enabled, ControlAction::ToggleQuietHours);
                 y += c1.h + 22.0;
 
                 self.draw_section_heading(col_x, y, col_w, "Prayer Alerts");
@@ -2062,6 +2373,10 @@ impl Renderer {
 
     pub unsafe fn render_widget_window(
         &mut self,
+        hwnd: HWND,
+        w_px: u32,
+        h_px: u32,
+        dpi: f32,
         settings: &Settings,
         width: f32,
         height: f32,
@@ -2069,15 +2384,8 @@ impl Renderer {
         self.sync_widget_formats(settings);
 
         let st = GetLocalTime();
-        let schedule = calculate_schedule(
-            settings,
-            st.wYear as i32,
-            st.wMonth as i32,
-            st.wDay as i32,
-            st.wHour as i32,
-            st.wMinute as i32,
-            st.wSecond as i32,
-        );
+        let schedule = self.get_cached_schedule(settings, &st);
+        self.last_widget_sig = Some(self.compute_sig(settings, &st));
 
         let [ar, ag, ab] = settings.accent_rgb;
         let [br, bg_g, bb] = settings.widget_bg_rgb;
@@ -2091,55 +2399,62 @@ impl Renderer {
         let outer_rect = RectF::new(0.0, 0.0, width.max(1.0), height.max(1.0));
 
         if is_glass {
-            self.ensure_glass_cache(width, height, settings);
+            self.ensure_glass_bitmap(hwnd, w_px, h_px, dpi, settings);
+            if self.glass_bitmap.is_none() {
+                self.ensure_glass_cache(width, height, settings);
+            } else {
+                self.glass_cache = None;
+            }
         } else {
-            self.glass_cache = None;
+            self.release_glass_cache();
         }
 
         self.rt.BeginDraw();
-        // Clear to fully transparent so DWM backdrop shows cleanly and opacity only fades the surface fill.
+        // Clear to fully transparent so DWM backdrop / optical glass mask stays crisp.
         self.rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
 
         match settings.surface_style {
             SurfaceStyle::LiquidGlass => {
-                let frost_tint = match settings.glass_blur_preset {
-                    GlassBlurPreset::Subtle => -0.08,
-                    GlassBlurPreset::Clear => 0.0,
-                    GlassBlurPreset::Frosted => 0.14,
-                };
-                let tint_alpha = (settings.glass_tint_opacity.clamp(5, 90) as f32 / 100.0
-                    + frost_tint)
-                    .clamp(0.05, 0.92);
                 let rim_f = settings.glass_rim_intensity.clamp(0, 100) as f32 / 100.0;
 
-                // Layer 1: Base translucent tint
-                self.fill_round(outer_rect, radius, rgba(br, bg_g, bb, tint_alpha));
-
-                if let Some(cache) = &self.glass_cache {
-                    let outer_rr = D2D1_ROUNDED_RECT {
-                        rect: to_d2d_rect(outer_rect),
-                        radiusX: radius,
-                        radiusY: radius,
-                    };
-                    // Layer 2: Soft diagonal specular sheen
-                    self.rt.FillRoundedRectangle(&outer_rr, &cache.sheen_brush);
-
-                    // Layer 3: Subtle inner refraction/bevel caustic rim
-                    let inner_rect = RectF::new(
-                        1.5,
-                        1.5,
-                        (width - 3.0).max(1.0),
-                        (height - 3.0).max(1.0),
+                if let Some((_, ref bmp)) = self.glass_bitmap {
+                    // Single cached blit: genuine refracted + blurred wallpaper bitmap (0% idle shader cost)
+                    self.rt.DrawBitmap(
+                        bmp,
+                        Some(&to_d2d_rect(outer_rect)),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
                     );
-                    let inner_rr = D2D1_ROUNDED_RECT {
-                        rect: to_d2d_rect(inner_rect),
-                        radiusX: (radius - 1.5).max(0.0),
-                        radiusY: (radius - 1.5).max(0.0),
+                } else {
+                    // Fallback when no wallpaper file is active (e.g. solid desktop color)
+                    let frost_tint = match settings.glass_blur_preset {
+                        GlassBlurPreset::Subtle => -0.08,
+                        GlassBlurPreset::Clear => 0.0,
+                        GlassBlurPreset::Frosted => 0.14,
                     };
-                    self.rt.DrawRoundedRectangle(&inner_rr, &cache.rim_brush, 1.0, None);
+                    let tint_alpha = (settings.glass_tint_opacity.clamp(5, 90) as f32 / 100.0
+                        + frost_tint)
+                        .clamp(0.05, 0.92);
+                    self.fill_round(outer_rect, radius, rgba(br, bg_g, bb, tint_alpha));
+                    if let Some(cache) = &self.glass_cache {
+                        let outer_rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(outer_rect),
+                            radiusX: radius,
+                            radiusY: radius,
+                        };
+                        self.rt.FillRoundedRectangle(&outer_rr, &cache.sheen_brush);
+                        let inner_rect = RectF::new(1.5, 1.5, (width - 3.0).max(1.0), (height - 3.0).max(1.0));
+                        let inner_rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(inner_rect),
+                            radiusX: (radius - 1.5).max(0.0),
+                            radiusY: (radius - 1.5).max(0.0),
+                        };
+                        self.rt.DrawRoundedRectangle(&inner_rr, &cache.rim_brush, 1.0, None);
+                    }
                 }
 
-                // Layer 4: Outer hairline or user-configured border
+                // Crisp outer hairline or user-configured border
                 if settings.widget_border_enabled && settings.widget_border_thickness > 0 {
                     let bw = settings.widget_border_thickness.clamp(0, 4) as f32;
                     let inset = bw * 0.5;
@@ -2147,14 +2462,14 @@ impl Renderer {
                         RectF::new(inset, inset, (width - bw).max(1.0), (height - bw).max(1.0)),
                         (radius - inset).max(0.0),
                         bw,
-                        rgba(sr, sg, sb, 0.30),
+                        rgba(sr, sg, sb, 0.28 + rim_f * 0.14),
                     );
                 } else {
                     self.stroke_round(
                         RectF::new(0.5, 0.5, (width - 1.0).max(1.0), (height - 1.0).max(1.0)),
                         (radius - 0.5).max(0.0),
                         0.85,
-                        rgba(255, 255, 255, 0.10 + rim_f * 0.16),
+                        rgba(255, 255, 255, 0.12 + rim_f * 0.18),
                     );
                 }
             }

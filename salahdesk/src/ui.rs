@@ -67,6 +67,8 @@ pub enum ControlAction {
     // Appearance — Accent, Background, Border, Material
     SetAccentSwatch(usize),
     DragHueSpectrum,
+    DragAccentSat,
+    DragAccentVal,
     SetBgSwatch(usize),
     SetBorderSwatch(usize),
     SetBackdrop(u8),
@@ -97,6 +99,8 @@ pub enum ControlAction {
 
     // Location
     CycleCity,
+    ToggleAutoTimezone,
+    SyncTimezoneNow,
     StepLatitude(i32),
     StepLongitude(i32),
     StepElevation(i32),
@@ -119,6 +123,9 @@ pub enum ControlAction {
     SetLeadTime(i32),
     DragToastDuration,
     TogglePlayAdhan,
+    BrowseAdhanAudio,
+    TestAdhanAudio,
+    ClearAdhanAudio,
     DragAdhanVolume,
     ToggleQuietHours,
     TogglePrayerAlert(usize),
@@ -147,31 +154,31 @@ pub struct SearchItem {
     pub keywords: &'static str,
 }
 
-pub const SEARCH_INDEX: [SearchItem; 47] = [
+pub const SEARCH_INDEX: [SearchItem; 50] = [
     SearchItem { page: PageId::General, id: "gen-startup", title: "Launch at Windows startup", section: "Startup", keywords: "boot auto login run" },
     SearchItem { page: PageId::General, id: "gen-clock", title: "Time format", section: "Regional & Time", keywords: "12h 24h clock am pm" },
     SearchItem { page: PageId::General, id: "gen-sec", title: "Show seconds in countdown", section: "Regional & Time", keywords: "seconds timer live" },
     SearchItem { page: PageId::General, id: "gen-hijri", title: "Show Hijri date", section: "Regional & Time", keywords: "islamic lunar calendar" },
     SearchItem { page: PageId::General, id: "gen-lang", title: "Display language", section: "Regional & Time", keywords: "locale english arabic turkish urdu" },
 
-    SearchItem { page: PageId::PrayerTimes, id: "pt-method", title: "Calculation method", section: "Schedule Engine", keywords: "mwl isna egypt makkah karachi tehran jafari" },
+    SearchItem { page: PageId::PrayerTimes, id: "pt-method", title: "Calculation method", section: "Schedule Engine", keywords: "mwl isna egypt makkah dubai kuwait qatar singapore turkey diyanet karachi tehran jafari" },
     SearchItem { page: PageId::PrayerTimes, id: "pt-asr", title: "Asr juristic method", section: "Schedule Engine", keywords: "shafi hanafi shadow" },
     SearchItem { page: PageId::PrayerTimes, id: "pt-highlat", title: "High latitude rule", section: "Schedule Engine", keywords: "angle middle seventh europe" },
     SearchItem { page: PageId::PrayerTimes, id: "pt-hijri", title: "Hijri date adjustment", section: "Schedule Engine", keywords: "moon sighting days offset" },
     SearchItem { page: PageId::PrayerTimes, id: "pt-offsets", title: "Manual minute adjustments", section: "Fine-Tuning Offsets", keywords: "fajr sunrise dhuhr asr maghrib isha" },
 
-    SearchItem { page: PageId::Appearance, id: "app-accent", title: "Custom accent color", section: "Accent & Theme", keywords: "color picker hex spectrum hue blue" },
+    SearchItem { page: PageId::Appearance, id: "app-accent", title: "Custom accent color", section: "Accent & Theme", keywords: "color picker hex spectrum hue saturation brightness blue" },
     SearchItem { page: PageId::Appearance, id: "app-mat", title: "Settings window material", section: "Accent & Theme", keywords: "mica acrylic solid dwm" },
     SearchItem { page: PageId::Appearance, id: "app-density", title: "Settings density", section: "Accent & Theme", keywords: "compact comfortable spacing" },
     SearchItem { page: PageId::Appearance, id: "app-font", title: "Font family", section: "Widget Typography", keywords: "typeface font segoe cascadia consolas" },
     SearchItem { page: PageId::Appearance, id: "app-wscale", title: "Font size scale", section: "Widget Typography", keywords: "size zoom text" },
     SearchItem { page: PageId::Appearance, id: "app-weight", title: "Font weight", section: "Widget Typography", keywords: "light normal medium semibold bold" },
     SearchItem { page: PageId::Appearance, id: "app-spacing", title: "Letter spacing", section: "Widget Typography", keywords: "tracking character spacing" },
-    SearchItem { page: PageId::Appearance, id: "app-bg", title: "Background color", section: "Widget Background & Border", keywords: "dark background hex" },
-    SearchItem { page: PageId::Appearance, id: "app-blur", title: "Surface style (Solid / Blur / Liquid Glass)", section: "Widget Background & Border", keywords: "glass liquid frosted acrylic blur solid material" },
+    SearchItem { page: PageId::Appearance, id: "app-bg", title: "Background color", section: "Widget Background & Border", keywords: "dark grey background hex" },
+    SearchItem { page: PageId::Appearance, id: "app-blur", title: "Surface style (Solid / Blur / Liquid Glass)", section: "Widget Background & Border", keywords: "glass liquid refraction frosted acrylic blur solid material" },
     SearchItem { page: PageId::Appearance, id: "app-opacity", title: "Opacity / transparency", section: "Widget Background & Border", keywords: "alpha transparent" },
     SearchItem { page: PageId::Appearance, id: "app-glass-tint", title: "Glass tint opacity", section: "Widget Background & Border", keywords: "liquid glass tint opacity translucency" },
-    SearchItem { page: PageId::Appearance, id: "app-glass-rim", title: "Rim highlight intensity", section: "Widget Background & Border", keywords: "liquid glass specular rim bevel glow" },
+    SearchItem { page: PageId::Appearance, id: "app-glass-rim", title: "Rim highlight intensity", section: "Widget Background & Border", keywords: "liquid glass specular rim bevel glow refraction" },
     SearchItem { page: PageId::Appearance, id: "app-glass-blur", title: "Glass blur preset", section: "Widget Background & Border", keywords: "liquid glass subtle clear frosted backdrop" },
     SearchItem { page: PageId::Appearance, id: "app-border", title: "Border / stroke", section: "Widget Background & Border", keywords: "outline stroke toggle" },
     SearchItem { page: PageId::Appearance, id: "app-bthick", title: "Border thickness", section: "Widget Background & Border", keywords: "width stroke px" },
@@ -183,11 +190,12 @@ pub const SEARCH_INDEX: [SearchItem; 47] = [
     SearchItem { page: PageId::Appearance, id: "app-icons", title: "Show icons per prayer", section: "Content Toggles", keywords: "sun moon icon glyph" },
     SearchItem { page: PageId::Appearance, id: "app-sunrise", title: "Show Sunrise row", section: "Content Toggles", keywords: "shuruq sunrise" },
 
-    SearchItem { page: PageId::Location, id: "loc-city", title: "City preset", section: "Active Location", keywords: "london makkah madinah istanbul cairo dubai new york" },
+    SearchItem { page: PageId::Location, id: "loc-city", title: "City preset", section: "Active Location", keywords: "london makkah madinah istanbul cairo dubai kuwait doha singapore new york" },
+    SearchItem { page: PageId::Location, id: "loc-autotz", title: "Auto-sync Windows timezone & DST", section: "Active Location", keywords: "windows clock daylight saving automatic timezone" },
     SearchItem { page: PageId::Location, id: "loc-lat", title: "Latitude", section: "Coordinates", keywords: "north south degrees" },
     SearchItem { page: PageId::Location, id: "loc-lon", title: "Longitude", section: "Coordinates", keywords: "east west degrees" },
     SearchItem { page: PageId::Location, id: "loc-elev", title: "Elevation", section: "Coordinates", keywords: "altitude meters" },
-    SearchItem { page: PageId::Location, id: "loc-tz", title: "UTC timezone offset", section: "Coordinates", keywords: "gmt utc hours" },
+    SearchItem { page: PageId::Location, id: "loc-tz", title: "UTC timezone offset", section: "Coordinates", keywords: "gmt utc hours dst" },
 
     SearchItem { page: PageId::DesktopMode, id: "dm-vis", title: "Show desktop widget", section: "Layout & Spacing", keywords: "visible hide show" },
     SearchItem { page: PageId::DesktopMode, id: "dm-layout", title: "Widget layout", section: "Layout & Spacing", keywords: "horizontal bar vertical card compact minimal" },
@@ -197,6 +205,9 @@ pub const SEARCH_INDEX: [SearchItem; 47] = [
     SearchItem { page: PageId::DesktopMode, id: "dm-corner", title: "Default anchor corner", section: "Positioning", keywords: "top left right bottom" },
     SearchItem { page: PageId::DesktopMode, id: "dm-snap", title: "Snap to grid and edges", section: "Positioning", keywords: "dock magnetic grid" },
     SearchItem { page: PageId::DesktopMode, id: "dm-lock", title: "Lock widget position", section: "Positioning", keywords: "freeze drag" },
+
+    SearchItem { page: PageId::Notifications, id: "not-adhan-file", title: "Adhan audio file", section: "Alerts & Sound", keywords: "mp3 wav audio browse chime allahu akbar adhan" },
+    SearchItem { page: PageId::Notifications, id: "not-vol", title: "Audio volume", section: "Alerts & Sound", keywords: "sound volume adhan level" },
 
     SearchItem { page: PageId::Advanced, id: "adv-trim", title: "Auto-trim idle working set", section: "Performance & Memory", keywords: "ram memory empty working set" },
     SearchItem { page: PageId::Advanced, id: "adv-port", title: "Portable configuration", section: "Storage & Data", keywords: "json appdata exe" },
